@@ -216,3 +216,7 @@ experiment_data/
 
 # Personal study notes
 learning/
+
+# Local only: test suite and experiment outputs
+tests/
+cs336_basics/experiments/
