@@ -10,26 +10,30 @@ from jaxtyping import Bool, Float, Int
 from torch import Tensor
 
 from cs336_basics import train_bpe as train_bpe_module
+from cs336_basics.optimizer import (
+    AdamW,
+    compute_cross_entropy,
+    learning_rate_schedule,
+)
 from cs336_basics.tokenizer import Tokenizer
+from cs336_basics.training_loop import (
+    data_loading,
+    gradient_clipping,
+    load_checkpoint,
+    save_checkpoint,
+)
 from cs336_basics.transformer import (
-    Linear,
     Embedding,
-    RMSNorm,
-    PositionWiseFeedForward,
-    RotaryPositionalEmbedding,
-    softmax,
-    scaled_dot_product_attention,
+    Linear,
     MultiHeadSelfAttention,
+    PositionWiseFeedForward,
+    RMSNorm,
+    RotaryPositionalEmbedding,
     TransformerBlock,
     TransformerLM,
+    scaled_dot_product_attention,
+    softmax,
 )
-from cs336_basics.optimizer import (
-    cross_entropy,
-    AdamW,
-    learning_rate_schedule,
-    gradient_clipping,
-)
-from cs336_basics.training_loop import data_loading, save_checkpoint, load_checkpoint
 
 
 def run_linear(
@@ -329,15 +333,15 @@ def run_transformer_block(
     )
     transformer.load_state_dict(
         {
-            "MHSA.W_Q.weight": weights["attn.q_proj.weight"],
-            "MHSA.W_K.weight": weights["attn.k_proj.weight"],
-            "MHSA.W_V.weight": weights["attn.v_proj.weight"],
-            "MHSA.W_O.weight": weights["attn.output_proj.weight"],
-            "RMSNorm1.gain": weights["ln1.weight"],
-            "FFN.weight1": weights["ffn.w1.weight"],
-            "FFN.weight2": weights["ffn.w2.weight"],
-            "FFN.weight3": weights["ffn.w3.weight"],
-            "RMSNorm2.gain": weights["ln2.weight"],
+            "mhsa.w_q.weight": weights["attn.q_proj.weight"],
+            "mhsa.w_k.weight": weights["attn.k_proj.weight"],
+            "mhsa.w_v.weight": weights["attn.v_proj.weight"],
+            "mhsa.w_o.weight": weights["attn.output_proj.weight"],
+            "rmsnorm1.gain": weights["ln1.weight"],
+            "ffn.weight1": weights["ffn.w1.weight"],
+            "ffn.weight2": weights["ffn.w2.weight"],
+            "ffn.weight3": weights["ffn.w3.weight"],
+            "rmsnorm2.gain": weights["ln2.weight"],
         }
     )
     return transformer.forward(in_features)
@@ -354,7 +358,7 @@ def run_transformer_lm(
     weights: dict[str, Tensor],
     in_indices: Int[Tensor, " batch_size sequence_length"],
 ) -> Float[Tensor, " batch_size sequence_length vocab_size"]:
-    """Given the weights of a Transformer language model and input indices,
+    r"""Given the weights of a Transformer language model and input indices,
     return the output of running a forward pass on the input indices.
 
     This function should use RoPE.
@@ -568,7 +572,7 @@ def run_cross_entropy(
     Returns:
         Float[Tensor, ""]: The average cross-entropy loss across examples.
     """
-    return cross_entropy(inputs, targets)
+    return compute_cross_entropy(inputs, targets)
 
 
 def run_gradient_clipping(

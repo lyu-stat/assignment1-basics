@@ -1,9 +1,11 @@
 """This script generate text from a trained transformer language model."""
 
-import torch
-from cs336_basics.transformer import TransformerLM, softmax
-from cs336_basics.tokenizer import Tokenizer
 import argparse
+
+import torch
+
+from cs336_basics.tokenizer import Tokenizer
+from cs336_basics.transformer import TransformerLM, softmax
 
 
 def generate_text(
@@ -159,6 +161,7 @@ if __name__ == "__main__":
         num_layers=args.num_layers,
         num_heads=args.num_heads,
         theta=args.theta,
+        tie_weights=True,  # checkpoints so far are tied
     ).to(generation_device)
     checkpoint = torch.load(args.model_checkpoint, map_location=generation_device)
     trained_model.load_state_dict(checkpoint["model_state_dict"])

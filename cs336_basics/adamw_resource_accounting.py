@@ -184,18 +184,20 @@ class AdamWResourceAccounting(TransformerResourceAccounting):
         # and backward pass requires approximately twice the FLOPs of the forward pass.
         num_tokens = batch_size * self.context_length * num_steps
         total_flops = 6 * self.get_params() * num_tokens
-        return total_flops / (mfu * peak_flops * 86400)  # 86400 seconds in a day
+        return total_flops / (mfu * peak_flops * 3600)  # 3600 seconds in an hour
 
 
 if __name__ == "__main__":
-    VOCAB_SIZE = 10000
+    VOCAB_SIZE = 32000
     CONTEXT_LENGTH = 256
     NUM_LAYERS = 4
     D_MODEL = 512
     NUM_HEADS = 16
     D_FF = 1344
-    BATCH_SIZE = 512
-    NUM_STEP = 2500
+    BATCH_SIZE = 128
+    NUM_STEP = 15000
+    MFU = 0.36
+    PEAK_FLOPS = 67 * 1e12  # H100 SXM theoretical peak FLOP throughput for float32
 
     resource_accounting = AdamWResourceAccounting(
         vocab_size=VOCAB_SIZE,
@@ -206,22 +208,18 @@ if __name__ == "__main__":
         d_ff=D_FF,
     )
 
-    print(
-        f"""Total parameter-related memory (GB):
-        {resource_accounting.get_total_param_related_memory():.2f}"""
-    )
-    print(
-        f"""Total peak memory that AdamW requires for batch size {BATCH_SIZE} (GB):
+    print(f"""Total parameter-related memory (GB):
+        {resource_accounting.get_total_param_related_memory():.2f}""")
+    print(f"""Total peak memory that AdamW requires for batch size {BATCH_SIZE} (GB):
         {resource_accounting.get_activations_memory(batch_size=BATCH_SIZE) +
-         resource_accounting.get_total_param_related_memory():.2f}"""
-    )
+         resource_accounting.get_total_param_related_memory():.2f}""")
     print(
-        "Estimated training time for 400K steps and batch size of 1024 "
-        "on NVIDIA A100 GPU that has theoretical peak FLOP throughput of 19.5 "
-        f"""teraFLOP/s for float32 operations, assuming 50% MFU (days):
+        f"Estimated training time for {NUM_STEP} steps and batch size of {BATCH_SIZE} "
+        f"on GPU that has theoretical peak FLOP throughput of {PEAK_FLOPS / 1e12} "
+        f"""teraFLOP/s for float32 operations, assuming {MFU*100}% MFU (hours):
         {resource_accounting.get_training_time(
-            mfu=0.5,
-            peak_flops=19.5*1e12,
+            mfu=MFU,
+            peak_flops=PEAK_FLOPS,
             batch_size=BATCH_SIZE,
             num_steps=NUM_STEP,
         ):.4f}"""

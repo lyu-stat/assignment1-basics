@@ -1,11 +1,24 @@
-from heapq import heappop, heappush, heapify
-import os
+import argparse
 import json
-from typing import BinaryIO
+import math
+import os
+import time
 from collections import Counter, defaultdict
+from heapq import heapify, heappop, heappush
+from itertools import pairwise
 from multiprocessing import Pool
+from typing import BinaryIO
+
 import regex as re
 from tqdm import tqdm
+
+# GPT-2 pre-tokenizer regex
+GPT2_PAT = re.compile(
+    r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
+)
+# Target size of one pre-tokenization chunk. Small chunks keep per-worker memory
+# bounded and balance load across workers.
+CHUNK_BYTES = 16 * 1024 * 1024
 
 
 def find_chunk_boundaries(
@@ -66,32 +79,29 @@ def find_chunk_boundaries(
     return sorted(set(chunk_boundaries))
 
 
-def byte_to_unicode(
-    keep: tuple[int, ...] = tuple(list(range(33, 127)) + [9, 10, 13, 32]),
-    start_cp: int = 256,
-) -> tuple[dict[int, str], dict[str, int]]:
-    """This function generates a mapping of 256 single bytes to unicode characters.
+def gpt2_bytes_to_unicode() -> dict[int, str]:
+    """GPT-2's mapping of the 256 byte values to printable unicode characters.
 
-    Args:
-        keep (tuple[int, ...]): This list contains the visiable single-byte Unicode
-            characters that we'll keep. Defaults to tuple(list(range(33, 127)) + [9,10,13,32]).
-        start_cp (int): This is the starting code point of replacing the invisiable bytes.
-            Defaults to 256.
+    Only used to serialize the vocab/merges as readable text: printable bytes map to
+    themselves, the other 68 (control chars, space, ...) map to chr(256 + n), so
+    space becomes 'Ġ' and newline becomes 'Ċ'. Training itself works on raw bytes.
 
     Returns:
-        dict[int, str]: This is the mapping from 256 single bytes to unicode characters.
-        dict[str, int]: This is the reverse mapping from unicode characters to bytes.
+        dict[int, str]: mapping from byte value to a printable unicode character.
     """
-    b2u = {}
-    n = start_cp
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = bs[:]
+    n = 0
     for b in range(256):
-        if b in keep:
-            b2u[b] = chr(b)
-        else:
-            b2u[b] = chr(n)
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
             n += 1
-    u2b = {v: k for k, v in b2u.items()}
-    return b2u, u2b
+    return dict(zip(bs, map(chr, cs)))
 
 
 def pre_tokenize(
@@ -99,227 +109,107 @@ def pre_tokenize(
     start: int,
     end: int,
     special_tokens: list[str],
-    byte_to_unicode_map: dict[int, str],
-    pre_tokenizer_regex: re.Pattern,
-) -> dict[tuple[str, ...], int]:
-    """Pre-tokenize a single chunk of text
+) -> Counter[bytes]:
+    """Pre-tokenize a single chunk of text.
+
+    The regex runs on the decoded text (not on byte-mapped text), so Unicode
+    letters/punctuation are classified correctly.
 
     Args:
         file_path (str): path of the text file
         start (int): starting point of the chunk within the text
         end (int): end point of the chunk within the text
         special_tokens (list[str]): the list of special tokens to separate documents
-        byte_to_unicode_map (dict[int, str]): mapping from bytes to unicode characters
-        pre_tokenizer_regex (re.Pattern): regex pattern for pre-tokenization
 
     Returns:
-        dict[tuple[str], int]: counts of each of the pre-tokens where the pretokens
-            split into characters
+        Counter[bytes]: counts of each pre-token, as UTF-8 bytes
     """
     with open(file_path, "rb") as file:
         file.seek(start)
-        chunk = file.read(end - start)
+        # Chunk boundaries sit on special tokens, so the chunk is valid UTF-8.
+        text = file.read(end - start).decode("utf-8")
 
-    # First split the chunk by the special tokens in bytes
-    segments_bytes = re.split(
-        b"|".join(re.escape(t.encode("utf-8")) for t in special_tokens), chunk
-    )
-    # regex works with bytes too. If subject is bytes, then pattern must be bytes.
-    # If subject is str, then pattern must be str.
+    # Split on special tokens so that no merging can occur across documents
+    if special_tokens:
+        special_pat = "|".join(
+            re.escape(t) for t in sorted(special_tokens, key=len, reverse=True)
+        )
+        segments = re.split(special_pat, text)
+    else:
+        segments = [text]
 
-    # Count the frequency of pretokens
-    counts = Counter()
-    for seg in segments_bytes:
-        # Map each byte to a unique Unicode character (byte-to-unicode trick)
-        seg = "".join(byte_to_unicode_map[b] for b in seg)
-        pretokens = pre_tokenizer_regex.finditer(seg)
-        for pretoken in pretokens:
+    # Count the frequency of pre-tokens (finditer: don't store all pre-tokens)
+    counts: Counter[str] = Counter()
+    for seg in segments:
+        for pretoken in GPT2_PAT.finditer(seg):
             counts[pretoken.group()] += 1
 
-    # Split pre-tokens into characters for easier processing later
-    new_counts = Counter()
-    for pretoken, count in counts.items():
-        new_counts[tuple(pretoken)] = count
-    return new_counts
+    return Counter({pretoken.encode("utf-8"): c for pretoken, c in counts.items()})
 
 
-def heap_pop_best(
-    pair_counts_heap: list[tuple[int, tuple[str, str]]],
-    pair_counts: dict[tuple[str, str], int],
-) -> tuple[str, str]:
-    """Pop the best pair from the heap, ensuring it's up-to-date.
+def _pre_tokenize_star(args: tuple) -> Counter[bytes]:
+    """Unpack arguments for Pool.imap_unordered."""
+    return pre_tokenize(*args)
+
+
+def count_pretokens(
+    input_path: str, special_tokens: list[str], num_processes: int | None = None
+) -> Counter[bytes]:
+    """Count pre-tokens of the whole file, in parallel over many small chunks.
 
     Args:
-        pair_counts_heap (list[tuple[int, tuple[str, str]]]):
-            heap of pair counts
-        pair_counts (dict[tuple[str, str], int]): current counts of pairs
+        input_path (str): path of the text file
+        special_tokens (list[str]): special tokens; the first one is used as chunk boundary
+        num_processes (int | None): number of worker processes. Defaults to os.cpu_count().
 
     Returns:
-        tuple[str, str]: the best pair of characters
+        Counter[bytes]: counts of each pre-token, as UTF-8 bytes
     """
-    # Find the top count that is valid
-    while pair_counts_heap:
-        neg_c, p = pair_counts_heap[0]
-        c = pair_counts[p]
-        if neg_c == -c:
-            top_count = c
-            break
-        heappop(pair_counts_heap)
+    num_processes = num_processes or os.cpu_count() or 1
+    file_size = os.path.getsize(input_path)
+
+    # Many more chunks than processes: bounded memory per worker + load balancing.
+    num_chunks = max(1, math.ceil(file_size / CHUNK_BYTES))
+    if num_chunks > 1:
+        num_chunks = max(num_chunks, 4 * num_processes)
+
+    if special_tokens and num_chunks > 1:
+        with open(input_path, "rb") as f:
+            boundaries = find_chunk_boundaries(
+                f, num_chunks, special_tokens[0].encode("utf-8")
+            )
     else:
-        raise ValueError("No valid pairs available in the heap.")
+        boundaries = [0, file_size]
 
-    # Collect all pairs with the top count
-    top_pairs = set()
-    while pair_counts_heap:
-        neg_c, p = pair_counts_heap[0]
-        c = pair_counts[p]
-        if -neg_c == top_count and -neg_c == c:
-            top_pairs.add(p)
-            heappop(pair_counts_heap)
-            continue
-        if -neg_c == top_count and -neg_c != c:
-            heappop(pair_counts_heap)
-            continue
-        break
+    args = [
+        (input_path, start, end, special_tokens) for start, end in pairwise(boundaries)
+    ]
 
-    # Select the lexicographically largest pair among them
-    best_pair = max(top_pairs)
+    # Small files: skip the cost of starting worker processes
+    if len(args) == 1:
+        return _pre_tokenize_star(args[0])
 
-    # Push back the other pairs into the heap
-    for p in top_pairs:
-        if p != best_pair:
-            heappush(pair_counts_heap, (-pair_counts[p], p))
-
-    return best_pair
+    pretoken_counts: Counter[bytes] = Counter()
+    with Pool(processes=min(num_processes, len(args))) as pool:
+        for result in pool.imap_unordered(_pre_tokenize_star, args):
+            pretoken_counts.update(result)
+    return pretoken_counts
 
 
-def merge_tokens(
-    pretoken_counts: Counter[tuple[str, ...]],
-    pair_counts: Counter[tuple[str, str]],
-    pair_counts_heap: list[tuple[int, tuple[str, str]]],
-    pair_to_pretokens: dict[tuple[str, str], set[tuple[str, ...]]],
-) -> tuple[
-    tuple[str, str],
-    Counter[tuple[str, ...]],
-    Counter[tuple[str, str]],
-    list[tuple[int, tuple[str, str]]],
-    dict[tuple[str, str], set[tuple[str, ...]]],
-]:
-    """Merge characters of the pre-tokens to add to the vocabulary.
+class _Desc:
+    """Wrapper that reverses ordering, so the min-heap pops the lexicographically
+    largest pair first among pairs with equal counts."""
 
-    Args:
-        pretoken_counts (Counter[tuple[str]]): counts of each of the pre-tokens
-        pair_counts (Counter[tuple[str, str]]): counts of each of the pairs
-        pair_counts_heap (list[tuple[int, tuple[str, str]]]):
-            to efficiently get the max pair
-        pair_to_pretokens (dict[str, set[tuple[str]]]): mapping from pairs to pre-tokens
+    __slots__ = ("key",)
 
-    Returns:
-        tuple[str, str]: the pair of characters selected to be merged and added to vocab
-        Counter[tuple[str, ...]]: counts of each of the updated pre-tokens
-        Counter[tuple[str, str]]: counts of each of the updated pairs
-        list[tuple[int, tuple[str, str]]]: updated heap for pair counts
-        dict[tuple[str, str], set[tuple[str, ...]]]: updated mapping from pairs to pre-tokens
-    """
-    # Within each pre-token, merge the adjacent characters(tokens),
-    # then count the pairs' frequencies.
-    # This will only run once in the very first merging.
-    if not pair_counts:
-        pair_counts = Counter()
-        pair_to_pretokens = defaultdict(set)
-        for pretoken, count in pretoken_counts.items():
-            for i in range(len(pretoken) - 1):
-                pair = (pretoken[i], pretoken[i + 1])
-                pair_counts[pair] += count
-                pair_to_pretokens[pair].add(pretoken)
-        # Use a heap to efficiently get the max pair later
-        pair_counts_heap = [(-c, p) for p, c in pair_counts.items()]
-        heapify(pair_counts_heap)
+    def __init__(self, key: tuple[bytes, bytes]):
+        self.key = key
 
-    # Find the merged pair with the highest frequency
-    selected_pair = heap_pop_best(pair_counts_heap, pair_counts)
+    def __lt__(self, other: "_Desc") -> bool:
+        return self.key > other.key
 
-    # List the affected pre-tokens to take a snapshot
-    # since we will modify the mapping during iteration
-    affected_pretokens = list(pair_to_pretokens[selected_pair])
-
-    # Process each affected pre-tokens to prepare for the next round of merging
-    for pretoken in affected_pretokens:
-        count = pretoken_counts[
-            pretoken
-        ]  # This is why you need to update pretoken_counts.
-
-        # Collect old pairs of this pre-token
-        old_pairs = []
-        for i in range(len(pretoken) - 1):
-            pair = (pretoken[i], pretoken[i + 1])
-            old_pairs.append(pair)
-        old_pairs_ctr = Counter(old_pairs)
-
-        # Build new pre-token by merging the selected pair
-        merged_pretoken = []
-        i = 0
-        while i < len(pretoken):
-            if (
-                i < len(pretoken) - 1
-                and (pretoken[i], pretoken[i + 1]) == selected_pair
-            ):
-                merged_pretoken.append(pretoken[i] + pretoken[i + 1])
-                i += 2  # Skip the next character as it's merged
-            else:
-                merged_pretoken.append(pretoken[i])
-                i += 1
-        merged_pretoken = tuple(merged_pretoken)
-
-        # Collect new pairs of this pre-token after merging
-        # When merged_pretoken has length 1, new_pairs will be empty.
-        new_pairs = []
-        for i in range(len(merged_pretoken) - 1):
-            pair = (merged_pretoken[i], merged_pretoken[i + 1])
-            new_pairs.append(pair)
-        new_pairs_ctr = Counter(new_pairs)
-
-        # More efficient way to update pair_counts and pair_counts_heap
-        pair_delta = defaultdict(int)
-        changed_pairs = set()
-
-        # Collect changed pairs and their deltas
-        for p, c in old_pairs_ctr.items():
-            pair_delta[p] -= c * count
-            changed_pairs.add(p)
-        for p, c in new_pairs_ctr.items():
-            pair_delta[p] += c * count
-            changed_pairs.add(p)
-
-        # Update changed pairs in pair_counts and pair_counts_heap with non-zero deltas
-        for p in changed_pairs:
-            newc = pair_counts[p] + pair_delta[p]
-            if newc <= 0:
-                pair_counts.pop(p, None)
-            if newc > 0 and pair_delta[p] != 0:
-                pair_counts[p] = newc
-                heappush(pair_counts_heap, (-newc, p))
-
-        # Update the mapping from pairs to pre-tokens
-        for p in old_pairs_ctr.keys():
-            pair_to_pretokens[p].discard(pretoken)
-            if not pair_to_pretokens[p]:
-                pair_to_pretokens.pop(p, None)
-
-        for p in new_pairs_ctr.keys():
-            pair_to_pretokens[p].add(merged_pretoken)
-
-        # Update the pre-token counts
-        pretoken_counts.pop(pretoken, None)
-        pretoken_counts[merged_pretoken] += count
-
-    return (
-        selected_pair,
-        pretoken_counts,
-        pair_counts,
-        pair_counts_heap,
-        pair_to_pretokens,
-    )
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _Desc) and self.key == other.key
 
 
 def train_bpe(
@@ -336,67 +226,98 @@ def train_bpe(
         dict[int, bytes]: the vocabulary mapping
         list[tuple[bytes, bytes]]]: list of merges performed
     """
-    with open(input_path, "rb") as f:
-        # Split the entire text into chunks for parallel processing
-        # special_tokens[0] is the token that represents boundary between documents.
-        boundaries = find_chunk_boundaries(f, 12, special_tokens[0].encode("utf-8"))
+    ## Pre-tokenize
+    pretoken_counts = count_pretokens(input_path, special_tokens)
 
-    # Create single bytes to Unicode character mapping
-    b2u, u2b = byte_to_unicode()
+    ## Initialize vocabulary with single-byte tokens and special tokens.
+    # Tokens are integer ids; a single byte b has id b.
+    vocab = {i: bytes([i]) for i in range(256)}
+    for token in special_tokens:
+        vocab[len(vocab)] = token.encode("utf-8")
 
-    # Use the regex-based GPT-2 pre-tokenizer to pre-tokenize each segment
-    gpt2_pat = re.compile(
-        r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
-    )
+    # Each distinct pre-token is a "word": a mutable list of token ids + its count.
+    words = [list(pretoken) for pretoken in pretoken_counts]
+    word_counts = list(pretoken_counts.values())
 
-    # Use Python's multiprocessing module
-    args = [
-        (input_path, start, end, special_tokens, b2u, gpt2_pat)
-        for start, end in zip(boundaries[:-1], boundaries[1:])
+    # Initial pair counts and pair -> words index
+    pair_counts: defaultdict[tuple[int, int], int] = defaultdict(int)
+    pair_to_words: defaultdict[tuple[int, int], set[int]] = defaultdict(set)
+    for w, (word, count) in enumerate(zip(words, word_counts)):
+        for pair in pairwise(word):
+            pair_counts[pair] += count
+            pair_to_words[pair].add(w)
+
+    # Max-heap of (count, tie-break by bytes). Entries may be stale; they are
+    # validated lazily when popped. The stored count is always an upper bound
+    # of the real count, because we only push when a count increases.
+    heap = [
+        (-c, _Desc((vocab[a], vocab[b])), (a, b)) for (a, b), c in pair_counts.items()
     ]
-    with Pool(processes=12) as pool:
-        results = pool.starmap(pre_tokenize, args)
+    heapify(heap)
 
-    # Combine results from the multiple processes
-    pretoken_counts = Counter()
-    for result in results:
-        # results are of the same Counter type.
-        pretoken_counts += result
-
-    ## Train BPE
-    with tqdm(
-        total=vocab_size - 256 - len(special_tokens), desc="BPE_training"
-    ) as pbar:
-        # Initialize vocabulary with single-byte tokens and special tokens
-        vocab = {i: bytes([i]) for i in range(256)}
-        for token in special_tokens:
-            vocab[len(vocab)] = token.encode("utf-8")
-
-        pair_counts = Counter()
-        pair_counts_heap = []
-        pair_to_pretokens = defaultdict(set)
-        merges = []
-        k = 0
-        while k < vocab_size - 256 - len(special_tokens):
-            (
-                merged_pairs,
-                pretoken_counts,
-                pair_counts,
-                pair_counts_heap,
-                pair_to_pretokens,
-            ) = merge_tokens(
-                pretoken_counts, pair_counts, pair_counts_heap, pair_to_pretokens
-            )
-            if not pair_counts:
+    merges = []
+    num_merges = vocab_size - len(vocab)
+    for _ in tqdm(range(num_merges), desc="BPE_training"):
+        ## Pop the best valid pair
+        best = None
+        while heap:
+            neg_c, desc, pair = heappop(heap)
+            c = pair_counts.get(pair, 0)
+            if c == -neg_c:
+                best = pair
                 break
-            merged_pairs_bytes = (
-                bytes(u2b[u] for u in merged_pairs[0]),
-                bytes(u2b[u] for u in merged_pairs[1]),
-            )
-            merges.append(merged_pairs_bytes)
-            vocab[len(vocab)] = merged_pairs_bytes[0] + merged_pairs_bytes[1]
-            k += 1
-            pbar.update(1)
+            if c > 0:  # stale (count went down): re-insert with the real count
+                heappush(heap, (-c, desc, pair))
+        if best is None:
+            break
+
+        a, b = best
+        new_id = len(vocab)
+        vocab[new_id] = vocab[a] + vocab[b]
+        merges.append((vocab[a], vocab[b]))
+
+        ## Merge the pair in every word that contains it; only the pairs
+        ## adjacent to each merge position change.
+        increased = set()
+        for w in pair_to_words.pop(best):
+            word = words[w]
+            n = len(word)
+            if n < 2:
+                continue
+            count = word_counts[w]
+            new_word: list[int] = []
+            i = 0
+            while i < n:
+                if i < n - 1 and word[i] == a and word[i + 1] == b:
+                    # Left neighbour (already-merged token if the previous one merged)
+                    if new_word:
+                        left = new_word[-1]
+                        pair_counts[(left, a)] -= count
+                        pair_counts[(left, new_id)] += count
+                        increased.add((left, new_id))
+                        pair_to_words[(left, new_id)].add(w)
+                    # Right neighbour (not yet processed)
+                    if i + 2 < n:
+                        right = word[i + 2]
+                        pair_counts[(b, right)] -= count
+                        pair_counts[(new_id, right)] += count
+                        increased.add((new_id, right))
+                        pair_to_words[(new_id, right)].add(w)
+                    new_word.append(new_id)
+                    i += 2
+                else:
+                    new_word.append(word[i])
+                    i += 1
+            words[w] = new_word
+
+        # The merged pair no longer exists anywhere
+        pair_counts.pop(best, None)
+
+        # Push only pairs whose count increased (decreases are fixed lazily)
+        for pair in increased:
+            c = pair_counts.get(pair, 0)
+            if c > 0:
+                heappush(heap, (-c, _Desc((vocab[pair[0]], vocab[pair[1]])), pair))
 
     return vocab, merges
 
@@ -408,7 +329,8 @@ def save_vocab_and_merges(
     vocab_filename: str,
     merges_filename: str,
 ) -> None:
-    """Save the vocabulary and merges to files.
+    """Save the vocabulary and merges to JSON files, using GPT-2's byte-to-unicode
+    mapping so every token is printable (e.g. b" the" -> "Ġthe").
 
     Args:
         vocab (dict[int, bytes]): vocabulary mapping
@@ -417,42 +339,83 @@ def save_vocab_and_merges(
         vocab_filename (str): name of the vocab file
         merges_filename (str): name of the merges file
     """
+    b2u = gpt2_bytes_to_unicode()
+
+    def to_str(token: bytes) -> str:
+        return "".join(b2u[b] for b in token)
+
     os.makedirs(output_dir, exist_ok=True)
     vocab_path = os.path.join(output_dir, vocab_filename)
     merges_path = os.path.join(output_dir, merges_filename)
 
     # Save vocab
-    gpt2_vocab = {
-        index: "".join(chr(b) for b in token) for index, token in vocab.items()
-    }  # Latin-1 style encoding
     with open(vocab_path, "w", encoding="utf-8") as f:
-        json.dump(gpt2_vocab, f, ensure_ascii=False, indent=4)
+        json.dump(
+            {index: to_str(token) for index, token in vocab.items()},
+            f,
+            ensure_ascii=False,
+            indent=4,
+        )
 
     # Save merges
-    merges_list = [
-        ["".join(chr(b1) for b1 in pair[0]), "".join(chr(b2) for b2 in pair[1])]
-        for pair in merges
-    ]  # Latin-1 style encoding
     with open(merges_path, "w", encoding="utf-8") as f:
-        json.dump(merges_list, f, ensure_ascii=False, indent=4)
+        json.dump(
+            [[to_str(t1), to_str(t2)] for t1, t2 in merges],
+            f,
+            ensure_ascii=False,
+            indent=4,
+        )
 
 
 if __name__ == "__main__":
-    # Special tokens
     END_TOKEN = "<|endoftext|>"
-    # Maximum size of the vocabulary
-    VOCAB_SIZE = 10000
-    # Path of the document
-    # TRAIN_FILE_PATH = "data/owt_train.txt"
-    TRAIN_FILE_PATH = "data/TinyStoriesV2-GPT4-train.txt"
+    # name -> (training file, vocab size)
+    DATASETS = {
+        "TinyStories": ("TinyStoriesV2-GPT4-train.txt", 10000),
+        "OWT": ("owt_train.txt", 32000),
+    }
 
-    OUTPUT_DIR = "cs336_basics"
-    VOCAB_FILENAME = "trained_tokenizer/bpe_vocab_OWT.json"
-    MERGES_FILENAME = "trained_tokenizer/bpe_merges_OWT.json"
+    parser = argparse.ArgumentParser(description="Train BPE tokenizers.")
+    parser.add_argument(
+        "--data_dir", default="data", help="Directory of training files."
+    )
+    parser.add_argument(
+        "--output_dir",
+        default="cs336_basics/trained_tokenizer",
+        help="Directory for bpe_vocab_<name>.json and bpe_merges_<name>.json.",
+    )
+    parser.add_argument(
+        "--datasets",
+        nargs="+",
+        choices=list(DATASETS),
+        default=list(DATASETS),
+        help="Which tokenizers to train (default: all).",
+    )
+    cli_args = parser.parse_args()
 
-    trained_vocab, trained_merges = train_bpe(TRAIN_FILE_PATH, VOCAB_SIZE, [END_TOKEN])
-    # save_vocab_and_merges(
-    #     trained_vocab, trained_merges, OUTPUT_DIR, VOCAB_FILENAME, MERGES_FILENAME
-    # )
-    # print(f"Saved BPE vocab to {os.path.join(OUTPUT_DIR, VOCAB_FILENAME)}")
-    # print(f"Saved BPE merges to {os.path.join(OUTPUT_DIR, MERGES_FILENAME)}")
+    t0_all = time.perf_counter()
+    for name in cli_args.datasets:
+        train_file, vocab_size = DATASETS[name]
+        train_path = os.path.join(cli_args.data_dir, train_file)
+        print(f"=== {name}: {train_path}, vocab size {vocab_size} ===")
+
+        t0 = time.perf_counter()
+        trained_vocab, trained_merges = train_bpe(train_path, vocab_size, [END_TOKEN])
+        print(f"Trained in {time.perf_counter() - t0:.1f} s")
+
+        longest = max(trained_vocab.values(), key=len)
+        print(f"Longest token ({len(longest)} bytes): {longest!r}")
+
+        vocab_filename = f"bpe_vocab_{name}.json"
+        merges_filename = f"bpe_merges_{name}.json"
+        save_vocab_and_merges(
+            trained_vocab,
+            trained_merges,
+            cli_args.output_dir,
+            vocab_filename,
+            merges_filename,
+        )
+        print(f"Saved {os.path.join(cli_args.output_dir, vocab_filename)}")
+        print(f"Saved {os.path.join(cli_args.output_dir, merges_filename)}")
+
+    print(f"All done in {time.perf_counter() - t0_all:.1f} s.")

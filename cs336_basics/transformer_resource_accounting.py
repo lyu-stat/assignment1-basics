@@ -136,15 +136,15 @@ def output_resource_accounting(
     )
 
     print(f"Resource Accounting for {model_name}:")
-    print(f"  Total Parameters: {total_params / 1e9:.2f} Billion")
-    print(f"  Total Memory Usage: {total_memory / (1024**3):.2f} GB")
-    print(f"  Total FLOPs per forward pass: {total_flops / 1e12:.2f} Trillion")
-    print(f"    - MHSA FLOPs: {mhsa_flops / 1e12:.2f} Trillion")
-    print(f"    - FFN FLOPs: {ffn_flops / 1e12:.2f} Trillion")
+    print(f"  Total Parameters: {total_params / 1e9:.4f} Billion")
+    print(f"  Total Memory Usage: {total_memory / (1024**3):.4f} GB")
+    print(f"  Total FLOPs per forward pass: {total_flops / 1e12:.4f} Trillion")
+    print(f"    - MHSA FLOPs: {mhsa_flops / 1e12:.4f} Trillion")
+    print(f"    - FFN FLOPs: {ffn_flops / 1e12:.4f} Trillion")
     print(
-        f"    - Transformer Layers FLOPs: {transformer_layers_flops / 1e12:.2f} Trillion"
+        f"    - Transformer Layers FLOPs: {transformer_layers_flops / 1e12:.4f} Trillion"
     )
-    print(f"    - Output Projection FLOPs: {output_flops / 1e12:.2f} Trillion")
+    print(f"    - Output Projection FLOPs: {output_flops / 1e12:.4f} Trillion")
     print("  Component Percentage of FLOPs:")
     print(f"    - MHSA: {mhsa_flops * num_layers / total_flops * 100:.2f}%")
     print(f"    - FFN: {ffn_flops * num_layers / total_flops * 100:.2f}%")

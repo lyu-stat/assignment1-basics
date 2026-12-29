@@ -1,7 +1,9 @@
-import torch
-from torch import nn
-from einops import rearrange
+import math
+
 import numpy as np
+import torch
+from einops import rearrange
+from torch import nn
 
 
 class Linear(nn.Module):
@@ -46,17 +48,19 @@ class Embedding(nn.Module):
         self,
         num_embeddings: int,
         embedding_dim: int,
+        std: float = 1.0,
     ):
         """Initialize the Embedding layer.
 
         Args:
             num_embeddings (int): size of the vocabulary.
             embedding_dim (int): dimension of the embedding vectors.
+            std (float, optional): init std, truncated at ±3 std. Defaults to 1.0 (the spec).
+                Use a smaller value (e.g. 1/sqrt(embedding_dim)) when the weight is tied
+                to the LM head, otherwise the initial logits are ~sqrt(d_model) too large.
         """
         super().__init__()
         self.weight = nn.Parameter(torch.empty((num_embeddings, embedding_dim)))
-        # nn.init.trunc_normal_(self.weight, mean=0, std=1, a=-3, b=3)
-        std = 1.0 / np.sqrt(embedding_dim)
         nn.init.trunc_normal_(self.weight, mean=0, std=std, a=-3 * std, b=3 * std)
 
     def forward(self, token_ids: torch.Tensor) -> torch.Tensor:
@@ -104,10 +108,8 @@ class RMSNorm(nn.Module):
         """
         in_dtype = x.dtype
         x = x.to(torch.float32)  # Prevent overflow when squaring
-        x_squared = x**2
-        x_mean_squared = torch.mean(x_squared, dim=-1, keepdim=True)
-        rms = torch.sqrt(x_mean_squared + self.eps)
-        x_normed = x / rms * self.gain
+        x_mean_squared = torch.mean(x**2, dim=-1, keepdim=True)
+        x_normed = x * torch.rsqrt(x_mean_squared + self.eps) * self.gain
         return x_normed.to(in_dtype)
 
 
@@ -184,8 +186,18 @@ class RotaryPositionalEmbedding(nn.Module):
         inv_freq = 1.0 / (theta**freq_seq)
         t = torch.arange(max_seq_len)
         freqs = torch.einsum("i,j->ij", t, inv_freq)  # Outer product of 2 vectors
-        self.register_buffer("cos_cached", torch.cos(freqs), persistent=False)
-        self.register_buffer("sin_cached", torch.sin(freqs), persistent=False)
+        # Repeat once here so two consecutive features (one pair) share the same cos/sin.
+        # Shape: (max_seq_len, d_k).
+        self.register_buffer(
+            "cos_cached",
+            torch.cos(freqs).repeat_interleave(2, dim=-1),
+            persistent=False,
+        )
+        self.register_buffer(
+            "sin_cached",
+            torch.sin(freqs).repeat_interleave(2, dim=-1),
+            persistent=False,
+        )
 
     def forward(
         self, x: torch.Tensor, token_positions: torch.Tensor | None = None
@@ -194,41 +206,26 @@ class RotaryPositionalEmbedding(nn.Module):
 
         Args:
             x (torch.Tensor): input tensor of shape (..., seq_len, d_k).
-            token_positions (torch.Tensor | None): tensor of shape (..., seq_len)
-                specifying the token positions of x along the sequence dimension.
+            token_positions (torch.Tensor | None): positions of shape (..., seq_len),
+                broadcastable to x.shape[:-1], e.g. (seq_len,) or (batch, seq_len).
+                None means positions 0..seq_len-1.
 
         Returns:
             torch.Tensor: output tensor of shape (..., seq_len, d_k).
         """
-        # It can be case where the full sequence is length 2048,
-        # but in this forward pass you are feeding only a chunk of it.
-        # For example, seq_len = 4, token_positions = [1000, 1001, 1002, 1003]
-        if token_positions is not None:
-            cos_cached = self.cos_cached[
-                token_positions.squeeze()
-            ]  # Might not be necessary, just to pass the tests
-            sin_cached = self.sin_cached[token_positions.squeeze()]
-        else:
+        # Positions can be offset, e.g. a chunk of a long sequence at [1000, ..., 1003].
+        if token_positions is None:
             seq_len = x.shape[-2]
-            cos_cached = self.cos_cached[
-                torch.arange(seq_len, device=self.cos_cached.device)
-            ]
-            sin_cached = self.sin_cached[
-                torch.arange(seq_len, device=self.sin_cached.device)
-            ]
-            # The default type of torch.arange(int) is torch.int64,
-            # which is compatible with buffer indexing.
+            cos = self.cos_cached[:seq_len]  # (seq_len, d_k)
+            sin = self.sin_cached[:seq_len]
+        else:
+            cos = self.cos_cached[token_positions]  # (..., seq_len, d_k)
+            sin = self.sin_cached[token_positions]
 
         x1, x2 = x[..., ::2], x[..., 1::2]  # Split last dim into even and odd parts
-        x_rotated = torch.stack([-x2, x1], dim=-1).reshape_as(
-            x
-        )  # Rotate X11, X12 to -X12, X11
-        # Shape of cos_cached, sin_cached: (max_seq_len, d_k/2).
-        # Repeat for even and odd to match the shape of x and allow
-        # two consecutive features in x share the same cos/sin.
-        cos_cached_rep = cos_cached.repeat_interleave(2, dim=1)
-        sin_cached_rep = sin_cached.repeat_interleave(2, dim=1)
-        return x * cos_cached_rep + x_rotated * sin_cached_rep
+        # Rotate each pair (x1, x2) -> (-x2, x1)
+        x_rotated = torch.stack([-x2, x1], dim=-1).reshape_as(x)
+        return x * cos + x_rotated * sin
 
 
 def softmax(x: torch.Tensor, dim: int, temperature: float) -> torch.Tensor:
@@ -247,6 +244,33 @@ def softmax(x: torch.Tensor, dim: int, temperature: float) -> torch.Tensor:
     x_exp = torch.exp(x_subtract_max / temperature)
     x_exp_sum = torch.sum(x_exp, dim=dim, keepdim=True)
     return x_exp / x_exp_sum
+
+
+def scaled_dot_product_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute the scaled dot-product attention.
+
+    Args:
+        q (torch.Tensor): query tensor of shape (..., seq_len, d_k).
+        k (torch.Tensor): key tensor of shape (..., seq_len, d_k).
+        v (torch.Tensor): value tensor of shape (..., seq_len, d_v).
+        mask (torch.Tensor | None, optional): boolean mask of shape (seq_len, seq_len)
+            indicating which keys the query should attend to. Defaults to None.
+
+    Returns:
+        torch.Tensor: scaled dot-product attention output of shape (..., seq_len, d_v).
+    """
+    d_k = k.shape[-1]
+    dot_product = q @ k.transpose(-2, -1)
+    if mask is not None:
+        dot_product = dot_product.masked_fill(~mask, float("-inf"))
+    scaled_dot_product = dot_product / np.sqrt(d_k)
+    attention_weights = softmax(scaled_dot_product, dim=-1, temperature=1.0)
+    return attention_weights @ v
 
 
 class MultiHeadSelfAttention(nn.Module):
@@ -271,13 +295,35 @@ class MultiHeadSelfAttention(nn.Module):
         assert d_model % num_heads == 0
         self.num_heads = num_heads
         self.d_k = self.d_v = d_model // num_heads
-        self.w_q = Linear(d_model, d_model)  # Registered submodules
-        self.w_k = Linear(d_model, d_model)
-        self.w_v = Linear(d_model, d_model)
+        # Fused QKV: weight = cat([W_Q, W_K, W_V], dim=0), so one matmul gives q, k, v.
+        self.w_qkv = Linear(d_model, 3 * d_model)
+        # Re-init each third as its own (d_model, d_model) Linear (Linear's fan-in/out would
+        # otherwise use d_model + 3*d_model and give a smaller std).
+        std = math.sqrt(2 / (d_model + d_model))
+        with torch.no_grad():
+            for w in self.w_qkv.weight.chunk(3, dim=0):
+                nn.init.trunc_normal_(w, mean=0, std=std, a=-3 * std, b=3 * std)
         self.w_o = Linear(d_model, d_model)
         self.rope = RotaryPositionalEmbedding(
             theta=theta, d_k=self.d_k, max_seq_len=max_seq_len
         )
+        # Causal mask built once, sliced to the current length in forward.
+        self.register_buffer(
+            "causal_mask",
+            torch.tril(torch.ones((max_seq_len, max_seq_len), dtype=torch.bool)),
+            persistent=False,
+        )
+        # Accept separate w_q / w_k / w_v weights (old checkpoints, test adapters).
+        self._register_load_state_dict_pre_hook(self._fuse_qkv_hook)
+
+    @staticmethod
+    def _fuse_qkv_hook(state_dict, prefix, *args):
+        """Replace {prefix}w_q/w_k/w_v.weight in a state dict with {prefix}w_qkv.weight."""
+        keys = [f"{prefix}w_{n}.weight" for n in "qkv"]
+        if all(k in state_dict for k in keys):
+            state_dict[f"{prefix}w_qkv.weight"] = torch.cat(
+                [state_dict.pop(k) for k in keys], dim=0
+            )
 
     def _scaled_dot_product_attention(
         self,
@@ -286,25 +332,8 @@ class MultiHeadSelfAttention(nn.Module):
         v: torch.Tensor,
         mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Compute the scaled dot-product attention.
-
-        Args:
-            q (torch.Tensor): query tensor of shape (..., seq_len, d_k).
-            k (torch.Tensor): key tensor of shape (..., seq_len, d_k).
-            v (torch.Tensor): value tensor of shape (..., seq_len, d_v).
-            mask (torch.Tensor | None, optional): boolean mask of shape (seq_len, seq_len)
-                indicating which keys the query should attend to. Defaults to None.
-
-        Returns:
-            torch.Tensor: scaled dot-product attention output of shape (..., seq_len, d_v).
-        """
-        d_k = k.shape[-1]
-        dot_product = q @ k.transpose(-2, -1)
-        if mask is not None:
-            dot_product = dot_product.masked_fill(~mask, float("-inf"))
-        scaled_dot_product = dot_product / np.sqrt(d_k)
-        attention_weights = softmax(scaled_dot_product, dim=-1, temperature=1.0)
-        return attention_weights @ v
+        """See `scaled_dot_product_attention`."""
+        return scaled_dot_product_attention(q, k, v, mask)
 
     def forward(
         self, x: torch.Tensor, token_positions: torch.Tensor | None = None
@@ -313,22 +342,17 @@ class MultiHeadSelfAttention(nn.Module):
 
         Args:
             x (torch.Tensor): input tensor of shape (batch_size, sequence_length, d_model).
-            token_positions (torch.Tensor | None): tensor of shape (sequence_length, )
-                specifying the token positions of x along the sequence dimension.
+            token_positions (torch.Tensor | None): positions of shape (..., seq_len),
+                e.g. (seq_len,) or (batch_size, seq_len). None means 0..seq_len-1.
 
         Returns:
             torch.Tensor: output tensor of shape (batch_size, sequence_length, d_model).
         """
-        # Create causal mask
-        seq_len = x.shape[1]
-        causal_mask = torch.tril(
-            torch.ones((seq_len, seq_len), dtype=torch.bool, device=x.device)
-        )
+        seq_len = x.shape[-2]
+        causal_mask = self.causal_mask[:seq_len, :seq_len]
 
-        # Compute query, key, value projections
-        q = self.w_q(x)
-        k = self.w_k(x)
-        v = self.w_v(x)
+        # Compute query, key, value projections in one matmul
+        q, k, v = self.w_qkv(x).chunk(3, dim=-1)
 
         # Head dimension split
         q_heads = rearrange(q, "b s (h d_k) -> b h s d_k", h=self.num_heads)
@@ -341,6 +365,9 @@ class MultiHeadSelfAttention(nn.Module):
         # When apply RoPE to both Q and K, their relative positional information
         # is encoded in the dot product QK^T, via the mathematical properties of RoPE -
         # (Rtqt)^T(Rsks) = qt^TR(t-s)ks.
+        if token_positions is not None and token_positions.dim() >= 2:
+            # (b, s) -> (b, 1, s) so positions broadcast over the head dim of (b, h, s, d_k)
+            token_positions = token_positions.unsqueeze(-2)
         q_heads = self.rope(q_heads, token_positions)
         k_heads = self.rope(k_heads, token_positions)
 
@@ -390,8 +417,8 @@ class TransformerBlock(nn.Module):
 
         Args:
             x (torch.Tensor): input tensor of shape (batch_size, sequence_length, d_model).
-            token_positions (torch.Tensor | None, optional): tensor of shape (..., seq_len)
-            specifying the positions of x along the sequence dimension. Defaults to None.
+            token_positions (torch.Tensor | None, optional): positions of shape (..., seq_len),
+                e.g. (seq_len,) or (batch_size, seq_len). None means 0..seq_len-1.
 
         Returns:
             torch.Tensor: output tensor of shape (batch_size, sequence_length, d_model).
@@ -421,24 +448,33 @@ class TransformerLM(nn.Module):
         context_length: int,
         num_layers: int,
         d_ff: int | None = None,
+        tie_weights: bool = False,
     ):
         """Initialize the Transformer language model.
 
         Args:
             d_model (int): dimension of the model.
             num_heads (int): number of self-attention heads.
-            d_ff (int): dimension of the feedforward layer.
+            d_ff (int | None): dimension of the feedforward layer. Defaults to ~8/3 * d_model
+                rounded up to a multiple of 64 (SwiGLU has 3 matrices, so this keeps the
+                parameter count of a 4 * d_model 2-matrix FFN).
             theta (float): Θ value for RoPE.
             vocab_size (int): size of the vocabulary.
             context_length (int): maximum context length.
             num_layers (int): number of transformer blocks.
+            tie_weights (bool): share the token embedding with the LM head. Defaults to
+                False (the spec). When True, the embedding is initialized with
+                std 1/sqrt(d_model) so the initial logits are O(1).
         """
         super().__init__()
         self.context_length = context_length
         self.d_model = d_model
-        self.token_embedding = Embedding(vocab_size, d_model)
+        self.tie_weights = tie_weights
+        self.token_embedding = Embedding(
+            vocab_size, d_model, std=d_model**-0.5 if tie_weights else 1.0
+        )
         if d_ff is None:
-            self.d_ff = d_model * 4
+            self.d_ff = 64 * math.ceil(8 / 3 * d_model / 64)
         else:
             self.d_ff = d_ff
         self.layers = nn.ModuleList(
@@ -454,8 +490,16 @@ class TransformerLM(nn.Module):
             ]
         )
         self.rmsnorm_final = RMSNorm(d_model)
-        self.output_projection = Linear(d_model, vocab_size)
-        self.output_projection.weight = self.token_embedding.weight  # Weight tying
+        if tie_weights:
+            # The LM head reuses token_embedding.weight in forward; no separate module.
+            # Drop a duplicate output_projection.weight from old tied checkpoints.
+            self._register_load_state_dict_pre_hook(
+                lambda state_dict, prefix, *args: state_dict.pop(
+                    f"{prefix}output_projection.weight", None
+                )
+            )
+        else:
+            self.output_projection = Linear(d_model, vocab_size)
 
     def forward(
         self, x: torch.Tensor, token_positions: torch.Tensor | None = None
@@ -464,8 +508,8 @@ class TransformerLM(nn.Module):
 
         Args:
             x (torch.Tensor): input tensor of shape (batch_size, sequence_length).
-            token_positions (torch.Tensor): tensor of shape (batch_size, sequence_length)
-                specifying the token positions of x along the sequence dimension.
+            token_positions (torch.Tensor | None): positions of shape (..., seq_len),
+                e.g. (seq_len,) or (batch_size, seq_len). None means 0..seq_len-1.
 
         Returns:
             torch.Tensor: output tensor of shape (batch_size, sequence_length, vocab_size).
@@ -481,4 +525,6 @@ class TransformerLM(nn.Module):
         x = self.rmsnorm_final(x)
 
         # Output projection to vocabulary size
+        if self.tie_weights:
+            return x @ self.token_embedding.weight.T
         return self.output_projection(x)

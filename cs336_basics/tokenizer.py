@@ -1,15 +1,29 @@
 import json
-from typing import Iterable, Iterator
-import regex as re
+import os
 import random
 import time
-import os
-from tqdm import tqdm
+from collections.abc import Iterable, Iterator
+from itertools import pairwise
+from multiprocessing import Pool
+
 import numpy as np
+import regex as re
+from tqdm import tqdm
+
+from cs336_basics.train_bpe import find_chunk_boundaries, gpt2_bytes_to_unicode
+
+GPT2_PAT = re.compile(
+    r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
+)
 
 
 class Tokenizer:
     """A simple Byte Pair Encoding (BPE) tokenizer."""
+
+    # Clear the pre-token cache when it grows past this many entries
+    MAX_CACHE_SIZE = 1 << 20
+    # encode_iterable buffers at least this many characters before encoding
+    STREAM_BUFFER_CHARS = 1 << 16
 
     def __init__(
         self,
@@ -24,37 +38,45 @@ class Tokenizer:
             merges (list[tuple[bytes, bytes]]): list of byte pair merges
             special_tokens (list[str] | None, optional): list of special tokens. Defaults to None.
         """
-        self.vocab = vocab
-        self.vocab_size = len(vocab)
+        self.vocab = dict(vocab)  # copy: don't modify the caller's dict
         self.merges = merges
-        self.merge_ranks = {p: i for i, p in enumerate(self.merges)}
         self.special_tokens = special_tokens or []
-        self.gpt2_pat = re.compile(
-            r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
-        )
+        self.token2id = {v: k for k, v in self.vocab.items()}
+
+        # Add special tokens to the vocabulary if missing
+        next_id = max(self.vocab) + 1
+        for token in self.special_tokens:
+            b = token.encode("utf-8")
+            if b not in self.token2id:
+                self.vocab[next_id] = b
+                self.token2id[b] = next_id
+                next_id += 1
+        self.vocab_size = len(self.vocab)
+
+        # Longest first, so overlapping special tokens match the longest one
         if self.special_tokens:
             self.special_pat = re.compile(
                 "("
                 + "|".join(
-                    re.escape(token)
-                    for token in sorted(self.special_tokens, reverse=True)
+                    re.escape(t)
+                    for t in sorted(self.special_tokens, key=len, reverse=True)
                 )
                 + ")"
             )
         else:
             self.special_pat = None
 
-        # Add special tokens to the vocabulary
-        if self.special_tokens:
-            i = 0
-            max_id = max(self.vocab.keys())
-            for token in self.special_tokens:
-                b = token.encode("utf-8")
-                if b not in self.vocab.values():
-                    self.vocab[max_id + 1 + i] = b
-                    i += 1
+        # Integer-id representation of the merges:
+        # (id_a, id_b) -> (rank, id of merged token)
+        self.byte_ids = [self.token2id[bytes([b])] for b in range(256)]
+        self.merge_map = {}
+        for rank, (a, b) in enumerate(merges):
+            merged = self.token2id.get(a + b)
+            if merged is not None:
+                self.merge_map[(self.token2id[a], self.token2id[b])] = (rank, merged)
 
-        self.token2id = {v: k for k, v in vocab.items()}
+        # Cache: pre-token string -> list of token ids
+        self.cache: dict[str, list[int]] = {}
 
     @classmethod
     def from_files(
@@ -73,19 +95,20 @@ class Tokenizer:
         Returns:
             Tokenizer: an instance of the Tokenizer class
         """
-        with open(vocab_filepath, "r", encoding="utf-8") as vf:
+        # Files are saved with GPT-2's byte-to-unicode mapping; invert it.
+        u2b = {u: b for b, u in gpt2_bytes_to_unicode().items()}
+
+        def to_bytes(s: str) -> bytes:
+            return bytes(u2b[ch] for ch in s)
+
+        with open(vocab_filepath, encoding="utf-8") as vf:
             saved_vocab = json.load(vf)
         # Convert string keys back to integers, and string values back to bytes
-        saved_vocab = {
-            int(k): bytes(ord(ch) for ch in v) for k, v in saved_vocab.items()
-        }  # Latin-1 style decoding
+        saved_vocab = {int(k): to_bytes(v) for k, v in saved_vocab.items()}
 
-        with open(merges_filepath, "r", encoding="utf-8") as mf:
+        with open(merges_filepath, encoding="utf-8") as mf:
             saved_merges = json.load(mf)
-        saved_merges = [
-            (bytes(ord(ch) for ch in item[0]), bytes(ord(ch) for ch in item[1]))
-            for item in saved_merges
-        ]  # Latin-1 style decoding
+        saved_merges = [(to_bytes(t1), to_bytes(t2)) for t1, t2 in saved_merges]
 
         return cls(
             saved_vocab,
@@ -93,87 +116,108 @@ class Tokenizer:
             special_tokens,
         )
 
-    def _split_on_special_tokens(self, text: str) -> list[tuple[str, bool]]:
-        """Splits the input text into chunks based on special tokens.
+    def _apply_bpe_merges(self, pretoken: str) -> list[int]:
+        """Apply BPE merges to one pre-token and return its token ids (cached).
 
         Args:
-            text (str): input text
+            pretoken (str): a pre-token produced by the regex pre-tokenizer
 
         Returns:
-            list[tuple[str, bool]]: list of tuples containing text chunks and a boolean indicator
-                                     for whether the chunk is a special token
+            list[int]: the token ids after applying BPE merges
         """
-        # Split the text using the special tokens pattern
-        chunks = self.special_pat.split(text)
+        cached = self.cache.get(pretoken)
+        if cached is not None:
+            return cached
 
-        # Identify special tokens in the chunks
-        results = []
-        for chunk in chunks:
-            if chunk in self.special_tokens:
-                results.append((chunk, True))
-            else:
-                results.append((chunk, False))
-        return results
+        byte_ids = self.byte_ids
+        merge_map = self.merge_map
+        ids = [byte_ids[b] for b in pretoken.encode("utf-8")]
 
-    def _get_pairs(self, tokens: list[bytes]) -> set[tuple[bytes, bytes]]:
-        """Return set of adjacent token pairs.
-
-        Args:
-            tokens (list[bytes]): list of tokens in bytes
-
-        Returns:
-            set(tuple[bytes, bytes]): set of adjacent token pairs
-        """
-        return {(tokens[i], tokens[i + 1]) for i in range(len(tokens) - 1)}
-
-    def _apply_bpe_merges(self, byte_sequence: bytes) -> list[bytes]:
-        """Apply BPE merges to a byte sequence to create tokens.
-
-        Args:
-            byte_sequance (bytes): a byte sequence to be tokenized
-
-        Returns:
-            list[bytes]: the list of tokens generated after applying BPE merges
-        """
-        # Initialize the list of tokens with individual bytes
-        tokens = [bytes([b]) for b in byte_sequence]
-
-        # Localize self attributes for faster access
-        merge_ranks = self.merge_ranks
-        get_pairs = self._get_pairs
-
-        pairs = get_pairs(tokens)
-
-        while True:
-            min_rank = float("inf")
-            best_pair = None
-            for p in pairs:
-                rank = merge_ranks.get(p, None)
-                if rank is not None and rank < min_rank:
-                    # You can't do "if rank and rank < min_rank:" because this fails if rank is 0.
-                    min_rank = rank
-                    best_pair = p
-
-            if not best_pair:
+        while len(ids) > 1:
+            # Find the adjacent pair with the lowest merge rank
+            best = None
+            for pair in pairwise(ids):
+                entry = merge_map.get(pair)
+                if entry is not None and (best is None or entry[0] < best[1][0]):
+                    best = (pair, entry)
+            if best is None:
                 break
 
-            new_tokens = []
+            # Merge every occurrence of that pair, left to right
+            (a, b), (_, merged) = best
+            new_ids = []
             i = 0
-            while i < len(tokens):
-                if i < len(tokens) - 1 and (tokens[i], tokens[i + 1]) == best_pair:
-                    new_tokens.append(tokens[i] + tokens[i + 1])
+            n = len(ids)
+            while i < n:
+                if i < n - 1 and ids[i] == a and ids[i + 1] == b:
+                    new_ids.append(merged)
                     i += 2
                 else:
-                    new_tokens.append(tokens[i])
+                    new_ids.append(ids[i])
                     i += 1
+            ids = new_ids
 
-            tokens = new_tokens
-            if len(tokens) == 1:
-                break
+        if len(self.cache) >= self.MAX_CACHE_SIZE:
+            self.cache.clear()
+        self.cache[pretoken] = ids
+        return ids
 
-            pairs = get_pairs(tokens)
+    def _special_prefix_len(self, text: str) -> int:
+        """Length of the longest suffix of text that is a proper prefix of a special
+        token (it may become a special token once more text arrives)."""
+        best = 0
+        for token in self.special_tokens:
+            for k in range(min(len(token) - 1, len(text)), best, -1):
+                if text.endswith(token[:k]):
+                    best = k
+                    break
+        return best
 
-        return tokens
+    def _encode_text(self, text: str, out: list[int], final: bool = True) -> str:
+        """Encode text, appending token ids to out.
+
+        If final is False, the trailing part whose tokenization could still change
+        when more text is appended (the last pre-token, and any partial special
+        token) is not encoded but returned, so that the caller can prepend it to
+        the next piece of text.
+
+        Args:
+            text (str): text to encode
+            out (list[int]): list to append token ids to
+            final (bool): whether no more text follows
+
+        Returns:
+            str: the unencoded remainder ("" if final)
+        """
+        tail = ""
+        if not final:
+            hold = self._special_prefix_len(text)
+            if hold:
+                text, tail = text[:-hold], text[-hold:]
+
+        # With a capturing group, split alternates [text, special, text, ...]
+        parts = self.special_pat.split(text) if self.special_pat else [text]
+        apply_bpe_merges = self._apply_bpe_merges
+        last = len(parts) - 1
+        for idx, part in enumerate(parts):
+            if idx % 2 == 1:
+                out.append(self.token2id[part.encode("utf-8")])
+                continue
+            if final or idx != last:
+                for m in GPT2_PAT.finditer(part):
+                    out.extend(apply_bpe_merges(m.group()))
+            else:
+                # A pre-token is final only if more text cannot change it: the
+                # character after it must exist (greedy runs, \s+(?!\S)), and so
+                # must 3 characters from its start (contractions 'll, 've, 're).
+                # Hold back everything from the first non-final pre-token.
+                n = len(part)
+                for m in GPT2_PAT.finditer(part):
+                    if m.end() >= n or m.start() + 3 > n:
+                        tail = part[m.start() :] + tail
+                        break
+                    out.extend(apply_bpe_merges(m.group()))
+        return tail
 
     def encode(self, text: str) -> list[int]:
         """Encodes a string into a list of token IDs using BPE.
@@ -184,43 +228,15 @@ class Tokenizer:
         Returns:
             list[int]: list of token IDs
         """
-        # Handle special tokens
-        if self.special_tokens:
-            results = self._split_on_special_tokens(text)
-        else:
-            results = [(text, False)]
-
-        # Pre-tokenization and BPE encoding
-        gpt2_pat = self.gpt2_pat
-        token2id = self.token2id
-        apply_bpe_merges = self._apply_bpe_merges
-
-        token_ids = []
-        for result in results:
-            chunk, is_special = result
-            if is_special:
-                # Encode special tokens directly
-                token_ids.append(token2id[chunk.encode("utf-8")])
-            else:
-                # Pre-tokenize the chunk
-                pretokens = gpt2_pat.finditer(chunk)
-
-                # Encode the pre-tokens using BPE
-                for pretoken in pretokens:
-                    # Convert the input string to bytes
-                    byte_sequence = pretoken.group().encode("utf-8")
-
-                    # Apply BPE merges to get tokens
-                    tokens = apply_bpe_merges(byte_sequence)
-
-                    # Convert tokens to their corresponding IDs using the vocabulary
-                    for token in tokens:
-                        token_ids.append(token2id[token])
-
+        token_ids: list[int] = []
+        self._encode_text(text, token_ids, final=True)
         return token_ids
 
     def encode_iterable(self, iterable: Iterable[str]) -> Iterator[int]:
         """Encodes an iterable of strings into a flat iterator of token IDs.
+
+        The result equals encode("".join(iterable)), while only buffering a small
+        amount of text at a time.
 
         Args:
             iterable (Iterable[str]): iterable of input strings to encode
@@ -228,12 +244,24 @@ class Tokenizer:
         Returns:
             Iterator[int]: flat iterator of token IDs
         """
+        pieces: list[str] = []
+        size = 0
         for text in iterable:
-            for token_id in self.encode(text):
-                yield token_id
+            pieces.append(text)
+            size += len(text)
+            if size >= self.STREAM_BUFFER_CHARS:
+                out: list[int] = []
+                tail = self._encode_text("".join(pieces), out, final=False)
+                yield from out
+                pieces, size = [tail], len(tail)
+        out = []
+        self._encode_text("".join(pieces), out, final=True)
+        yield from out
 
     def decode(self, ids: list[int]) -> str:
         """Decodes a list of token IDs back into a string.
+
+        Malformed UTF-8 is replaced with U+FFFD.
 
         Args:
             ids (list[int]): list of token IDs to decode
@@ -241,43 +269,39 @@ class Tokenizer:
         Returns:
             str: decoded string
         """
-        byte_sequence = bytearray()
-        for token_id in ids:
-            byte_sequence.extend(self.vocab[token_id])
-        return byte_sequence.decode("utf-8", errors="ignore")
+        vocab = self.vocab
+        return b"".join(vocab[i] for i in ids).decode("utf-8", errors="replace")
 
 
 def encode_and_return_compression_ratio(
     tokenizer: Tokenizer, sample: list[str]
 ) -> float:
-    """Encodes the input text and returns the compression ratio.
+    """Encodes the input documents and returns the compression ratio.
 
     Args:
         tokenizer (Tokenizer): the tokenizer to use
-        text (str): input text to encode
+        sample (list[str]): input documents to encode
 
     Returns:
-        float: compression ratio (original length / encoded length)
+        float: compression ratio (bytes / tokens)
     """
-    original_length = len("".join(sample).encode("utf-8"))
-    encoded_length = 0
-    for _ in tokenizer.encode_iterable(sample):
-        encoded_length += 1
+    original_length = sum(len(doc.encode("utf-8")) for doc in sample)
+    encoded_length = sum(len(tokenizer.encode(doc)) for doc in sample)
     return original_length / encoded_length if encoded_length > 0 else 0.0
 
 
 def sample_documents(filepath: str, special_token: str, n: int) -> list[str]:
-    """Samples n documents from the path to the cohort file.
+    """Samples n documents from a text file.
 
     Args:
-        filepath (str): the path to the cohort file
+        filepath (str): the path to the text file
         special_token (str): the token that separates documents
         n (int): number of documents to sample
 
     Returns:
         list[str]: list of sampled documents
     """
-    with open(filepath, "r", encoding="utf-8") as f:
+    with open(filepath, encoding="utf-8") as f:
         content = f.read()
     documents = content.split(special_token)
     random.seed(42)
@@ -297,38 +321,121 @@ def measure_throughput_bytes_per_sec(
         int: total bytes processed
         float: bytes processed per second
     """
+    total_bytes = os.path.getsize(filepath)
+
+    def lines_with_progress(f, pbar):
+        for line in f:
+            pbar.update(len(line.encode("utf-8")))
+            yield line
+
     t0 = time.perf_counter()
-    total_bytes = 0
-    with open(filepath, "r", encoding="utf-8") as f:
-        # Get total file size for progress bar
-        f.seek(0, os.SEEK_END)
-        total_size = f.tell()
-        f.seek(0)
-        with tqdm(total=total_size, desc="Tokenizing") as pbar:
-            for line in f:
-                line_bytes = line.encode("utf-8")
-                total_bytes += len(line_bytes)
-                _ = tokenizer.encode(line)
-                pbar.update(len(line_bytes))
-    t1 = time.perf_counter()
-    elapsed_time = t1 - t0
+    with (
+        open(filepath, encoding="utf-8") as f,
+        tqdm(total=total_bytes, desc="Tokenizing", unit="B", unit_scale=True) as pbar,
+    ):
+        for _ in tokenizer.encode_iterable(lines_with_progress(f, pbar)):
+            pass
+    elapsed_time = time.perf_counter() - t0
     bytes_per_second = total_bytes / elapsed_time if elapsed_time > 0 else 0.0
     return total_bytes, bytes_per_second
 
 
-def encode_file_stream(tokenizer: Tokenizer, filepath: str) -> np.ndarray:
-    """Encode the contents of a file into a NumPy array of token IDs line by line.
+# Per-worker tokenizer, built once by the Pool initializer
+_WORKER_TOKENIZER: Tokenizer | None = None
+
+
+def _init_worker(vocab, merges, special_tokens) -> None:
+    global _WORKER_TOKENIZER
+    _WORKER_TOKENIZER = Tokenizer(vocab, merges, special_tokens)
+
+
+def _encode_chunk(args: tuple[str, int, int]) -> np.ndarray:
+    """Encode the bytes [start, end) of a file (chunk starts at a special token)."""
+    filepath, start, end = args
+    with open(filepath, "rb") as f:
+        f.seek(start)
+        text = f.read(end - start).decode("utf-8")
+    assert _WORKER_TOKENIZER is not None, "call _init_worker first"
+    return np.array(_WORKER_TOKENIZER.encode(text), dtype=np.uint16)
+
+
+def encode_file_stream(
+    tokenizer: Tokenizer,
+    filepath: str,
+    output_filepath: str,
+    num_processes: int | None = None,
+    chunk_bytes: int = 16 * 1024 * 1024,
+) -> int:
+    """Encode a text file into a .npy file of uint16 token IDs.
+
+    The file is split at special tokens into chunks that are encoded in parallel;
+    the token IDs are streamed to disk, so memory stays bounded.
 
     Args:
         tokenizer (Tokenizer): the tokenizer to use
         filepath (str): path to the text file to be encoded
+        output_filepath (str): path of the output .npy file
+        num_processes (int | None): number of worker processes. Defaults to os.cpu_count().
+        chunk_bytes (int): target chunk size in bytes
 
     Returns:
-        np.ndarray: NumPy array of token IDs
+        int: number of tokens written
     """
-    with open(filepath, "r", encoding="utf-8") as f:
-        token_ids = list(tokenizer.encode_iterable(f))
-    return np.array(token_ids, dtype=np.uint16)
+    assert tokenizer.vocab_size <= 2**16, "Token IDs do not fit in uint16"
+    num_processes = num_processes or os.cpu_count() or 1
+    file_size = os.path.getsize(filepath)
+    raw_path = output_filepath + ".tmp.bin"
+
+    with open(raw_path, "wb") as raw:
+        if tokenizer.special_tokens:
+            num_chunks = max(1, -(-file_size // chunk_bytes))
+            with open(filepath, "rb") as f:
+                boundaries = find_chunk_boundaries(
+                    f, num_chunks, tokenizer.special_tokens[0].encode("utf-8")
+                )
+            args = [(filepath, s, e) for s, e in pairwise(boundaries)]
+            with (
+                Pool(
+                    processes=min(num_processes, len(args)),
+                    initializer=_init_worker,
+                    initargs=(
+                        tokenizer.vocab,
+                        tokenizer.merges,
+                        tokenizer.special_tokens,
+                    ),
+                ) as pool,
+                tqdm(
+                    total=file_size, desc="Encoding", unit="B", unit_scale=True
+                ) as pbar,
+            ):
+                # imap keeps chunk order
+                for (_, s, e), ids in zip(args, pool.imap(_encode_chunk, args)):
+                    ids.tofile(raw)
+                    pbar.update(e - s)
+        else:
+            # No special token to split on: stream serially
+            with open(filepath, encoding="utf-8") as f:
+                buf = []
+                for token_id in tokenizer.encode_iterable(f):
+                    buf.append(token_id)
+                    if len(buf) >= 1 << 20:
+                        np.array(buf, dtype=np.uint16).tofile(raw)
+                        buf.clear()
+                np.array(buf, dtype=np.uint16).tofile(raw)
+
+    # Convert the raw stream into a .npy file, block by block
+    raw_ids = np.memmap(raw_path, dtype=np.uint16, mode="r")
+    num_tokens = len(raw_ids)
+    out = np.lib.format.open_memmap(
+        output_filepath, mode="w+", dtype=np.uint16, shape=(num_tokens,)
+    )
+    block = 1 << 26
+    for i in range(0, num_tokens, block):
+        out[i : i + block] = raw_ids[i : i + block]
+    out.flush()
+    del out, raw_ids
+    os.remove(raw_path)
+    return num_tokens
 
 
 def save_numpy_array(array: np.ndarray, output_filepath: str) -> None:
@@ -342,31 +449,54 @@ def save_numpy_array(array: np.ndarray, output_filepath: str) -> None:
 
 
 if __name__ == "__main__":
-    VOCAB_FILEPATH = "cs336_basics/trained_tokenizer/bpe_vocab_OWT.json"
-    MERGES_FILEPATH = "cs336_basics/trained_tokenizer/bpe_merges_OWT.json"
     SPECIAL_TOKENS = ["<|endoftext|>"]
-    ENCODE_FILEPATH = "data/owt_train.txt"
-    TOKEN_IDS_FILEPATH = "cs336_basics/encoded_token_ids/OWT_train.npy"
+    TOKENIZER_DIR = "cs336_basics/trained_tokenizer"
+    OUTPUT_DIR = "cs336_basics/encoded_token_ids"
 
-    # Load the tokenizer
-    bpe_tokenizer = Tokenizer.from_files(
-        VOCAB_FILEPATH, MERGES_FILEPATH, SPECIAL_TOKENS
-    )
+    # Each dataset is encoded with the tokenizer trained on it.
+    DATASETS = {
+        "TinyStories": {
+            "train": "data/TinyStoriesV2-GPT4-train.txt",
+            "valid": "data/TinyStoriesV2-GPT4-valid.txt",
+        },
+        "OWT": {
+            "train": "data/owt_train.txt",
+            "valid": "data/owt_valid.txt",
+        },
+    }
 
-    # Encode file and save token IDs
-    t0_encode = time.perf_counter()
-    encoded_token_ids = encode_file_stream(bpe_tokenizer, ENCODE_FILEPATH)
-    save_numpy_array(encoded_token_ids, TOKEN_IDS_FILEPATH)
-    t1_encode = time.perf_counter()
-    print(f"Encoded {ENCODE_FILEPATH} in {t1_encode - t0_encode:.2f} seconds.")
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    t0_all = time.perf_counter()
+    for name, splits in DATASETS.items():
+        bpe_tokenizer = Tokenizer.from_files(
+            f"{TOKENIZER_DIR}/bpe_vocab_{name}.json",
+            f"{TOKENIZER_DIR}/bpe_merges_{name}.json",
+            SPECIAL_TOKENS,
+        )
+        print(f"=== {name} (vocab size {bpe_tokenizer.vocab_size}) ===")
 
-    # # Estimate compression ratio
-    # cohort = sample_documents("data/owt_valid.txt", "<|endoftext|>", 10)
-    # compression_ratio = encode_and_return_compression_ratio(bpe_tokenizer, cohort)
-    # print(f"OWT Compression Ratio: {compression_ratio:.2f}")
+        # Encode each split and save token IDs
+        for split, input_path in splits.items():
+            output_path = f"{OUTPUT_DIR}/{name}_{split}.npy"
+            t0 = time.perf_counter()
+            n_tokens = encode_file_stream(bpe_tokenizer, input_path, output_path)
+            dt = time.perf_counter() - t0
+            print(
+                f"Encoded {input_path} -> {output_path}: {n_tokens} tokens "
+                f"in {dt:.2f} s ({os.path.getsize(input_path) / dt / 1e6:.2f} MB/s)"
+            )
 
-    # # Estimate throughput
-    # tot_bytes, bps = measure_throughput_bytes_per_sec(
-    #     bpe_tokenizer, "data/owt_valid.txt"
-    # )
-    # print(f"Processed {tot_bytes} bytes in OWT Valid at {bps:.2f} bytes/second")
+        # Compression ratio on 10 sampled validation documents
+        cohort = sample_documents(splits["valid"], SPECIAL_TOKENS[0], 10)
+        compression_ratio = encode_and_return_compression_ratio(bpe_tokenizer, cohort)
+        print(f"{name} compression ratio: {compression_ratio:.2f} bytes/token")
+
+        # Single-process throughput on the validation file
+        tot_bytes, bps = measure_throughput_bytes_per_sec(
+            bpe_tokenizer, splits["valid"]
+        )
+        print(
+            f"{name} valid: processed {tot_bytes} bytes at {bps / 1e6:.2f} MB/s (single process)"
+        )
+
+    print(f"All datasets done in {time.perf_counter() - t0_all:.2f} s.")

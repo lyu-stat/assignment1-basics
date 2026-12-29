@@ -191,3 +191,28 @@ outputs/
 
 # Playground notebook
 playground.ipynb
+verify/
+# ggshield cache (ggshield adds this line itself otherwise, which fails pre-commit)
+.cache_ggshield
+
+# Secrets / credentials
+secrets/
+credentials*.txt
+
+# macOS Finder metadata
+.DS_Store
+
+# Generated artifacts (profiler output, autograd graph renders)
+profile.html
+profile.json
+computation_graph
+computation_graph.pdf
+
+# Course handout (not our work); the 2025 PDF is tracked upstream
+cs336_spring2026_assignment1_basics.pdf
+
+# Experiment results (loss CSVs, learning-curve plots)
+experiment_data/
+
+# Personal study notes
+learning/

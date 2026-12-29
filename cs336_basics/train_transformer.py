@@ -2,28 +2,29 @@
 
 import argparse
 import os
+
 import numpy as np
 import torch
+
 import wandb
+from cs336_basics.optimizer import (
+    AdamW,
+    compute_cross_entropy,
+    learning_rate_schedule,
+)
 from cs336_basics.training_loop import (
-    gradient_clipping,
-    data_loading,
-    save_checkpoint,
-    load_checkpoint,
-    make_checkpoint_dir,
-    estimate_val_loss,
     ActivationNormTracker,
     ActivationPerModuleNormTracker,
     compute_gradient_norms,
     compute_parameter_norms,
+    data_loading,
+    estimate_val_loss,
+    gradient_clipping,
+    load_checkpoint,
+    make_checkpoint_dir,
+    save_checkpoint,
 )
 from cs336_basics.transformer import TransformerLM
-from cs336_basics.optimizer import (
-    compute_cross_entropy,
-    AdamW,
-    learning_rate_schedule,
-)
-
 
 ## Model and Optimizer hyperparameters from the command line arguments
 parser = argparse.ArgumentParser(description="Train a Transformer Language Model.")
@@ -149,6 +150,7 @@ transformer_model = TransformerLM(
     num_heads=args.n_heads,
     d_model=args.d_model,
     theta=args.theta,
+    tie_weights=True,  # checkpoints so far are tied
 )
 transformer_model.to(training_device)
 optimizer = AdamW(
