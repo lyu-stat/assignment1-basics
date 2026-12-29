@@ -12,9 +12,7 @@ from tqdm import tqdm
 
 from cs336_basics.train_bpe import find_chunk_boundaries, gpt2_bytes_to_unicode
 
-GPT2_PAT = re.compile(
-    r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
-)
+GPT2_PAT = re.compile(r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+""")
 
 
 class Tokenizer:
@@ -56,12 +54,7 @@ class Tokenizer:
         # Longest first, so overlapping special tokens match the longest one
         if self.special_tokens:
             self.special_pat = re.compile(
-                "("
-                + "|".join(
-                    re.escape(t)
-                    for t in sorted(self.special_tokens, key=len, reverse=True)
-                )
-                + ")"
+                "(" + "|".join(re.escape(t) for t in sorted(self.special_tokens, key=len, reverse=True)) + ")"
             )
         else:
             self.special_pat = None
@@ -273,9 +266,7 @@ class Tokenizer:
         return b"".join(vocab[i] for i in ids).decode("utf-8", errors="replace")
 
 
-def encode_and_return_compression_ratio(
-    tokenizer: Tokenizer, sample: list[str]
-) -> float:
+def encode_and_return_compression_ratio(tokenizer: Tokenizer, sample: list[str]) -> float:
     """Encodes the input documents and returns the compression ratio.
 
     Args:
@@ -308,9 +299,7 @@ def sample_documents(filepath: str, special_token: str, n: int) -> list[str]:
     return random.sample(documents, n)
 
 
-def measure_throughput_bytes_per_sec(
-    tokenizer: Tokenizer, filepath: str
-) -> tuple[int, float]:
+def measure_throughput_bytes_per_sec(tokenizer: Tokenizer, filepath: str) -> tuple[int, float]:
     """Measure the throughput of Tokenizer in bytes per second.
 
     Args:
@@ -387,13 +376,13 @@ def encode_file_stream(
     raw_path = output_filepath + ".tmp.bin"
 
     with open(raw_path, "wb") as raw:
+        args: list[tuple[str, int, int]] = []
         if tokenizer.special_tokens:
             num_chunks = max(1, -(-file_size // chunk_bytes))
             with open(filepath, "rb") as f:
-                boundaries = find_chunk_boundaries(
-                    f, num_chunks, tokenizer.special_tokens[0].encode("utf-8")
-                )
+                boundaries = find_chunk_boundaries(f, num_chunks, tokenizer.special_tokens[0].encode("utf-8"))
             args = [(filepath, s, e) for s, e in pairwise(boundaries)]
+        if tokenizer.special_tokens and args:  # args is empty for an empty file
             with (
                 Pool(
                     processes=min(num_processes, len(args)),
@@ -404,15 +393,13 @@ def encode_file_stream(
                         tokenizer.special_tokens,
                     ),
                 ) as pool,
-                tqdm(
-                    total=file_size, desc="Encoding", unit="B", unit_scale=True
-                ) as pbar,
+                tqdm(total=file_size, desc="Encoding", unit="B", unit_scale=True) as pbar,
             ):
                 # imap keeps chunk order
                 for (_, s, e), ids in zip(args, pool.imap(_encode_chunk, args)):
                     ids.tofile(raw)
                     pbar.update(e - s)
-        else:
+        elif not tokenizer.special_tokens:
             # No special token to split on: stream serially
             with open(filepath, encoding="utf-8") as f:
                 buf = []
@@ -424,11 +411,13 @@ def encode_file_stream(
                 np.array(buf, dtype=np.uint16).tofile(raw)
 
     # Convert the raw stream into a .npy file, block by block
+    if os.path.getsize(raw_path) == 0:  # np.memmap can't map an empty file
+        np.save(output_filepath, np.zeros(0, dtype=np.uint16))
+        os.remove(raw_path)
+        return 0
     raw_ids = np.memmap(raw_path, dtype=np.uint16, mode="r")
     num_tokens = len(raw_ids)
-    out = np.lib.format.open_memmap(
-        output_filepath, mode="w+", dtype=np.uint16, shape=(num_tokens,)
-    )
+    out = np.lib.format.open_memmap(output_filepath, mode="w+", dtype=np.uint16, shape=(num_tokens,))
     block = 1 << 26
     for i in range(0, num_tokens, block):
         out[i : i + block] = raw_ids[i : i + block]
@@ -492,11 +481,7 @@ if __name__ == "__main__":
         print(f"{name} compression ratio: {compression_ratio:.2f} bytes/token")
 
         # Single-process throughput on the validation file
-        tot_bytes, bps = measure_throughput_bytes_per_sec(
-            bpe_tokenizer, splits["valid"]
-        )
-        print(
-            f"{name} valid: processed {tot_bytes} bytes at {bps / 1e6:.2f} MB/s (single process)"
-        )
+        tot_bytes, bps = measure_throughput_bytes_per_sec(bpe_tokenizer, splits["valid"])
+        print(f"{name} valid: processed {tot_bytes} bytes at {bps / 1e6:.2f} MB/s (single process)")
 
     print(f"All datasets done in {time.perf_counter() - t0_all:.2f} s.")

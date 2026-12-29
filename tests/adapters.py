@@ -32,6 +32,7 @@ from cs336_basics.transformer import (
     TransformerBlock,
     TransformerLM,
     scaled_dot_product_attention,
+    silu,
     softmax,
 )
 
@@ -174,7 +175,21 @@ def run_multihead_self_attention(
         Float[Tensor, " ... sequence_length d_out"]: Tensor with the output of running your optimized, batched multi-headed attention
         implementation with the given QKV projection weights and input features.
     """
-    raise NotImplementedError
+    multi_head_attention = MultiHeadSelfAttention(
+        d_model=d_model,
+        num_heads=num_heads,
+        theta=None,
+        max_seq_len=in_features.shape[-2],
+    )
+    multi_head_attention.load_state_dict(
+        {
+            "w_q.weight": q_proj_weight,
+            "w_k.weight": k_proj_weight,
+            "w_v.weight": v_proj_weight,
+            "w_o.weight": o_proj_weight,
+        }
+    )
+    return multi_head_attention.forward(in_features)
 
 
 def run_multihead_self_attention_with_rope(
@@ -222,10 +237,10 @@ def run_multihead_self_attention_with_rope(
     )
     multi_head_attention.load_state_dict(
         {
-            "W_Q.weight": q_proj_weight,
-            "W_K.weight": k_proj_weight,
-            "W_V.weight": v_proj_weight,
-            "W_O.weight": o_proj_weight,
+            "w_q.weight": q_proj_weight,
+            "w_k.weight": k_proj_weight,
+            "w_v.weight": v_proj_weight,
+            "w_o.weight": o_proj_weight,
         }
     )
     return multi_head_attention.forward(in_features, token_positions)
@@ -445,33 +460,15 @@ def run_transformer_lm(
     for layer_idx in range(num_layers):
         state_dict.update(
             {
-                f"layers.{layer_idx}.mhsa.w_q.weight": weights[
-                    f"layers.{layer_idx}.attn.q_proj.weight"
-                ],
-                f"layers.{layer_idx}.mhsa.w_k.weight": weights[
-                    f"layers.{layer_idx}.attn.k_proj.weight"
-                ],
-                f"layers.{layer_idx}.mhsa.w_v.weight": weights[
-                    f"layers.{layer_idx}.attn.v_proj.weight"
-                ],
-                f"layers.{layer_idx}.mhsa.w_o.weight": weights[
-                    f"layers.{layer_idx}.attn.output_proj.weight"
-                ],
-                f"layers.{layer_idx}.rmsnorm1.gain": weights[
-                    f"layers.{layer_idx}.ln1.weight"
-                ],
-                f"layers.{layer_idx}.ffn.weight1": weights[
-                    f"layers.{layer_idx}.ffn.w1.weight"
-                ],
-                f"layers.{layer_idx}.ffn.weight2": weights[
-                    f"layers.{layer_idx}.ffn.w2.weight"
-                ],
-                f"layers.{layer_idx}.ffn.weight3": weights[
-                    f"layers.{layer_idx}.ffn.w3.weight"
-                ],
-                f"layers.{layer_idx}.rmsnorm2.gain": weights[
-                    f"layers.{layer_idx}.ln2.weight"
-                ],
+                f"layers.{layer_idx}.mhsa.w_q.weight": weights[f"layers.{layer_idx}.attn.q_proj.weight"],
+                f"layers.{layer_idx}.mhsa.w_k.weight": weights[f"layers.{layer_idx}.attn.k_proj.weight"],
+                f"layers.{layer_idx}.mhsa.w_v.weight": weights[f"layers.{layer_idx}.attn.v_proj.weight"],
+                f"layers.{layer_idx}.mhsa.w_o.weight": weights[f"layers.{layer_idx}.attn.output_proj.weight"],
+                f"layers.{layer_idx}.rmsnorm1.gain": weights[f"layers.{layer_idx}.ln1.weight"],
+                f"layers.{layer_idx}.ffn.weight1": weights[f"layers.{layer_idx}.ffn.w1.weight"],
+                f"layers.{layer_idx}.ffn.weight2": weights[f"layers.{layer_idx}.ffn.w2.weight"],
+                f"layers.{layer_idx}.ffn.weight3": weights[f"layers.{layer_idx}.ffn.w3.weight"],
+                f"layers.{layer_idx}.rmsnorm2.gain": weights[f"layers.{layer_idx}.ln2.weight"],
             }
         )
     transformer_lm.load_state_dict(state_dict)
@@ -499,7 +496,7 @@ def run_rmsnorm(
         RMSNorm of the `in_features`.
     """
     rms_norm = RMSNorm(d_model, eps)
-    rms_norm.load_state_dict({"scale": weights})
+    rms_norm.load_state_dict({"gain": weights})
     return rms_norm.forward(in_features)
 
 
@@ -514,8 +511,7 @@ def run_silu(in_features: Float[Tensor, " ..."]) -> Float[Tensor, " ..."]:
         Float[Tensor,"..."]: of with the same shape as `in_features` with the output of applying
         SiLU to each element.
     """
-
-    raise NotImplementedError
+    return silu(in_features)
 
 
 def run_get_batch(
@@ -554,7 +550,7 @@ def run_softmax(in_features: Float[Tensor, " ..."], dim: int) -> Float[Tensor, "
         Float[Tensor, "..."]: Tensor of with the same shape as `in_features` with the output of
         softmax normalizing the specified `dim`.
     """
-    return softmax(in_features, dim)
+    return softmax(in_features, dim, temperature=1.0)
 
 
 def run_cross_entropy(
@@ -575,9 +571,7 @@ def run_cross_entropy(
     return compute_cross_entropy(inputs, targets)
 
 
-def run_gradient_clipping(
-    parameters: Iterable[torch.nn.Parameter], max_l2_norm: float
-) -> None:
+def run_gradient_clipping(parameters: Iterable[torch.nn.Parameter], max_l2_norm: float) -> None:
     """Given a set of parameters, clip their combined gradients to have l2 norm at most max_l2_norm.
 
     Args:
@@ -646,7 +640,7 @@ def run_save_checkpoint(
             we've completed.
         out (str | os.PathLike | BinaryIO | IO[bytes]): Path or file-like object to serialize the model, optimizer, and iteration to.
     """
-    return save_checkpoint(model, optimizer, iteration, out)
+    return save_checkpoint(model, optimizer, iteration, run_id="", out=out)
 
 
 def run_load_checkpoint(
@@ -667,7 +661,8 @@ def run_load_checkpoint(
     Returns:
         int: the previously-serialized number of iterations.
     """
-    return load_checkpoint(src, model, optimizer)
+    iteration, _run_id = load_checkpoint(src, model, optimizer)
+    return iteration
 
 
 def get_tokenizer(

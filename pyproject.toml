@@ -38,6 +38,9 @@ log_cli = true
 log_cli_level = "WARNING"
 addopts = "-s"
 
+[tool.black]
+line-length = 120  # keep in sync with [tool.ruff]
+
 [tool.ruff]
 line-length = 120
 

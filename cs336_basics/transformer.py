@@ -73,9 +73,7 @@ class Embedding(nn.Module):
             torch.Tensor: embeddings of shape (batch_size, sequence_length, embedding_dim).
         """
         token_ids_long = token_ids.to(torch.long)
-        return self.weight[
-            token_ids_long
-        ]  # Advanced indexing. For each entry in token_ids_long, treat it as a
+        return self.weight[token_ids_long]  # Advanced indexing. For each entry in token_ids_long, treat it as a
         # row index into self.weight. PyTorch indexing operator onlly accepts torch.long (int64).
 
 
@@ -113,6 +111,18 @@ class RMSNorm(nn.Module):
         return x_normed.to(in_dtype)
 
 
+def silu(x: torch.Tensor) -> torch.Tensor:
+    """SiLU activation function.
+
+    Args:
+        x (torch.Tensor): input tensor of any shape.
+
+    Returns:
+        torch.Tensor: output tensor of the same size as input.
+    """
+    return x * torch.sigmoid(x)
+
+
 class PositionWiseFeedForward(nn.Module):
     """Position-wise Feedforward layer, employing SwiGLU activation function.
     FFN(x) = SwiGLU(x, W1, W2, W3) = W2(SiLU(W1x)⊙W3x)
@@ -140,15 +150,8 @@ class PositionWiseFeedForward(nn.Module):
         nn.init.trunc_normal_(self.weight3, mean=0, std=std, a=-3 * std, b=3 * std)
 
     def _silu(self, x: torch.Tensor) -> torch.Tensor:
-        """SiLU activation function.
-
-        Args:
-            x (torch.Tensor): input tensor of any shape.
-
-        Returns:
-            torch.Tensor: output tensor of the same size as input.
-        """
-        return x * torch.sigmoid(x)
+        """See `silu`."""
+        return silu(x)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Forward pass on the Positionwise_Feedforward layer.
@@ -199,9 +202,7 @@ class RotaryPositionalEmbedding(nn.Module):
             persistent=False,
         )
 
-    def forward(
-        self, x: torch.Tensor, token_positions: torch.Tensor | None = None
-    ) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, token_positions: torch.Tensor | None = None) -> torch.Tensor:
         """Forward pass of RoPE.
 
         Args:
@@ -280,7 +281,7 @@ class MultiHeadSelfAttention(nn.Module):
         self,
         d_model: int,
         num_heads: int,
-        theta: float,
+        theta: float | None,
         max_seq_len: int,
     ):
         """Initialize the MultiHeadSelfAttention layer.
@@ -288,7 +289,7 @@ class MultiHeadSelfAttention(nn.Module):
         Args:
             d_model (int): dimension of the model.
             num_heads (int): number of heads.
-            theta (float): Θ value for RoPE.
+            theta (float | None): Θ value for RoPE; None disables RoPE.
             max_seq_len (int): maximum sequence length that can be handled.
         """
         super().__init__()
@@ -304,8 +305,8 @@ class MultiHeadSelfAttention(nn.Module):
             for w in self.w_qkv.weight.chunk(3, dim=0):
                 nn.init.trunc_normal_(w, mean=0, std=std, a=-3 * std, b=3 * std)
         self.w_o = Linear(d_model, d_model)
-        self.rope = RotaryPositionalEmbedding(
-            theta=theta, d_k=self.d_k, max_seq_len=max_seq_len
+        self.rope = (
+            RotaryPositionalEmbedding(theta=theta, d_k=self.d_k, max_seq_len=max_seq_len) if theta is not None else None
         )
         # Causal mask built once, sliced to the current length in forward.
         self.register_buffer(
@@ -321,9 +322,7 @@ class MultiHeadSelfAttention(nn.Module):
         """Replace {prefix}w_q/w_k/w_v.weight in a state dict with {prefix}w_qkv.weight."""
         keys = [f"{prefix}w_{n}.weight" for n in "qkv"]
         if all(k in state_dict for k in keys):
-            state_dict[f"{prefix}w_qkv.weight"] = torch.cat(
-                [state_dict.pop(k) for k in keys], dim=0
-            )
+            state_dict[f"{prefix}w_qkv.weight"] = torch.cat([state_dict.pop(k) for k in keys], dim=0)
 
     def _scaled_dot_product_attention(
         self,
@@ -335,9 +334,7 @@ class MultiHeadSelfAttention(nn.Module):
         """See `scaled_dot_product_attention`."""
         return scaled_dot_product_attention(q, k, v, mask)
 
-    def forward(
-        self, x: torch.Tensor, token_positions: torch.Tensor | None = None
-    ) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, token_positions: torch.Tensor | None = None) -> torch.Tensor:
         """Forward pass of the MultiHeadSelfAttention layer.
 
         Args:
@@ -365,16 +362,15 @@ class MultiHeadSelfAttention(nn.Module):
         # When apply RoPE to both Q and K, their relative positional information
         # is encoded in the dot product QK^T, via the mathematical properties of RoPE -
         # (Rtqt)^T(Rsks) = qt^TR(t-s)ks.
-        if token_positions is not None and token_positions.dim() >= 2:
-            # (b, s) -> (b, 1, s) so positions broadcast over the head dim of (b, h, s, d_k)
-            token_positions = token_positions.unsqueeze(-2)
-        q_heads = self.rope(q_heads, token_positions)
-        k_heads = self.rope(k_heads, token_positions)
+        if self.rope is not None:
+            if token_positions is not None and token_positions.dim() >= 2:
+                # (b, s) -> (b, 1, s) so positions broadcast over the head dim of (b, h, s, d_k)
+                token_positions = token_positions.unsqueeze(-2)
+            q_heads = self.rope(q_heads, token_positions)
+            k_heads = self.rope(k_heads, token_positions)
 
         # Compute scaled dot-product attention for each head
-        attention_outputs = self._scaled_dot_product_attention(
-            q_heads, k_heads, v_heads, causal_mask
-        )
+        attention_outputs = self._scaled_dot_product_attention(q_heads, k_heads, v_heads, causal_mask)
 
         # Concatenate heads
         concat_attention = rearrange(attention_outputs, "b h s d_v -> b s (h d_v)")
@@ -387,9 +383,7 @@ class TransformerBlock(nn.Module):
     """Pre-norm transformer block with multi-head self-attention and position-wise
     feedforward network."""
 
-    def __init__(
-        self, d_model: int, num_heads: int, d_ff: int, theta: float, max_seq_len: int
-    ):
+    def __init__(self, d_model: int, num_heads: int, d_ff: int, theta: float, max_seq_len: int):
         """Initialize the transformer block.
 
         Args:
@@ -410,9 +404,7 @@ class TransformerBlock(nn.Module):
         self.rmsnorm2 = RMSNorm(d_model)
         self.ffn = PositionWiseFeedForward(d_model, d_ff)
 
-    def forward(
-        self, x: torch.Tensor, token_positions: torch.Tensor | None = None
-    ) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, token_positions: torch.Tensor | None = None) -> torch.Tensor:
         """Forward pass of one transformer block.
 
         Args:
@@ -470,9 +462,7 @@ class TransformerLM(nn.Module):
         self.context_length = context_length
         self.d_model = d_model
         self.tie_weights = tie_weights
-        self.token_embedding = Embedding(
-            vocab_size, d_model, std=d_model**-0.5 if tie_weights else 1.0
-        )
+        self.token_embedding = Embedding(vocab_size, d_model, std=d_model**-0.5 if tie_weights else 1.0)
         if d_ff is None:
             self.d_ff = 64 * math.ceil(8 / 3 * d_model / 64)
         else:
@@ -494,16 +484,12 @@ class TransformerLM(nn.Module):
             # The LM head reuses token_embedding.weight in forward; no separate module.
             # Drop a duplicate output_projection.weight from old tied checkpoints.
             self._register_load_state_dict_pre_hook(
-                lambda state_dict, prefix, *args: state_dict.pop(
-                    f"{prefix}output_projection.weight", None
-                )
+                lambda state_dict, prefix, *args: state_dict.pop(f"{prefix}output_projection.weight", None)
             )
         else:
             self.output_projection = Linear(d_model, vocab_size)
 
-    def forward(
-        self, x: torch.Tensor, token_positions: torch.Tensor | None = None
-    ) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, token_positions: torch.Tensor | None = None) -> torch.Tensor:
         """Forward pass of the Transformer language model.
 
         Args:

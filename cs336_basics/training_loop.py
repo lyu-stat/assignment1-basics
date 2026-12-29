@@ -1,11 +1,14 @@
-import os
-from typing import BinaryIO, IO, Iterable
-from os import PathLike
-import time
 import math
+import os
+import time
+from collections.abc import Iterable
+from os import PathLike
+from typing import IO, BinaryIO
+
 import numpy as np
 import torch
 from torch import nn
+
 from cs336_basics.optimizer import compute_cross_entropy
 
 
@@ -28,9 +31,9 @@ def data_loading(
     # dtype np.int64 corresponds to torch.long
 
     for i in range(batch_size):
-        start_idx = np.random.randint(
-            0, len(x) - context_length - 1
-        )  # len(x) - context_length is exclusive.
+        # Valid starts are 0..len(x)-context_length-1 (the target needs one extra token);
+        # randint's upper bound is exclusive.
+        start_idx = np.random.randint(0, len(x) - context_length)
         inputs_array[i, :] = x[start_idx : start_idx + context_length]
         target_array[i, :] = x[start_idx + 1 : start_idx + context_length + 1]
 
@@ -130,9 +133,7 @@ def estimate_val_loss(
     total_loss = 0.0
     with torch.no_grad():  # Ask PyTorch not to create computation graphs
         for _ in range(eval_iters):
-            val_inputs, val_targets = data_loading(
-                val_dataset, batch_size, context_length, device
-            )
+            val_inputs, val_targets = data_loading(val_dataset, batch_size, context_length, device)
             val_logits = model(val_inputs)
             val_loss = compute_cross_entropy(val_logits, val_targets)
             total_loss += float(val_loss.item())
@@ -163,9 +164,7 @@ def gradient_clipping(params: list[nn.Parameter], max_norm: float) -> None:
                 p.grad *= clip_coef
 
 
-def _accumulate_tensor_stats(
-    tensor: torch.Tensor, tss: float, total_numel: int
-) -> tuple[float, int]:
+def _accumulate_tensor_stats(tensor: torch.Tensor, tss: float, total_numel: int) -> tuple[float, int]:
     """Accumulate the total sum of squares of the elements of the tensor
     and accumulate the total number of elements.
 
@@ -222,9 +221,7 @@ def compute_gradient_norms(parameters: Iterable[nn.Parameter]) -> tuple[float, f
     return l2_norm, rms_norm
 
 
-def _accumulate_output_stats(
-    output: object, tss: float, total_numel: int
-) -> tuple[float, int]:
+def _accumulate_output_stats(output: object, tss: float, total_numel: int) -> tuple[float, int]:
     """Accumulate the total sum of squares of all tensors within the output and
     accumulate total number of elements within the output
 
@@ -275,9 +272,7 @@ class ActivationNormTracker:
             input (tuple): inputs to the module.
             output (torch.Tensor): output from the module.
         """
-        self._tss, self._total_numel = _accumulate_output_stats(
-            output, self._tss, self._total_numel
-        )
+        self._tss, self._total_numel = _accumulate_output_stats(output, self._tss, self._total_numel)
 
     def reset(self) -> None:
         """Reset the tracker statistics."""
@@ -290,9 +285,7 @@ class ActivationNormTracker:
         Returns:
             float: RMS norm of the tracked activations.
         """
-        return (
-            math.sqrt(self._tss / self._total_numel) if self._total_numel > 0 else 0.0
-        )
+        return math.sqrt(self._tss / self._total_numel) if self._total_numel > 0 else 0.0
 
     def close(self) -> None:
         """Remove all registered hooks."""
@@ -327,9 +320,7 @@ class ActivationPerModuleNormTracker:
 
         def _hook(module: nn.Module, input: tuple, output: torch.Tensor) -> None:
             stats = self._module_stats[module_name]
-            stats["tss"], stats["total_numel"] = _accumulate_output_stats(
-                output, stats["tss"], stats["total_numel"]
-            )
+            stats["tss"], stats["total_numel"] = _accumulate_output_stats(output, stats["tss"], stats["total_numel"])
 
         return _hook
 
@@ -348,9 +339,7 @@ class ActivationPerModuleNormTracker:
         rms_norms = {}
         for name, stats in self._module_stats.items():
             total_numel = stats["total_numel"]
-            rms_norms[name] = (
-                math.sqrt(stats["tss"] / total_numel) if total_numel > 0 else 0.0
-            )
+            rms_norms[name] = math.sqrt(stats["tss"] / total_numel) if total_numel > 0 else 0.0
         return rms_norms
 
     def close(self) -> None:
