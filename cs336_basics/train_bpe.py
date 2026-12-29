@@ -1,4 +1,5 @@
 import argparse
+import gc
 import json
 import math
 import os
@@ -13,9 +14,7 @@ import regex as re
 from tqdm import tqdm
 
 # GPT-2 pre-tokenizer regex
-GPT2_PAT = re.compile(
-    r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
-)
+GPT2_PAT = re.compile(r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+""")
 # Target size of one pre-tokenization chunk. Small chunks keep per-worker memory
 # bounded and balance load across workers.
 CHUNK_BYTES = 16 * 1024 * 1024
@@ -37,9 +36,7 @@ def find_chunk_boundaries(
     Returns:
         list[int]: List of byte offsets representing chunk boundaries
     """
-    assert isinstance(
-        split_special_token, bytes
-    ), "Must represent special token as a bytestring"
+    assert isinstance(split_special_token, bytes), "Must represent special token as a bytestring"
 
     # Get total file size in bytes
     file.seek(0, os.SEEK_END)
@@ -89,11 +86,7 @@ def gpt2_bytes_to_unicode() -> dict[int, str]:
     Returns:
         dict[int, str]: mapping from byte value to a printable unicode character.
     """
-    bs = (
-        list(range(ord("!"), ord("~") + 1))
-        + list(range(ord("¡"), ord("¬") + 1))
-        + list(range(ord("®"), ord("ÿ") + 1))
-    )
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
     cs = bs[:]
     n = 0
     for b in range(256):
@@ -131,9 +124,7 @@ def pre_tokenize(
 
     # Split on special tokens so that no merging can occur across documents
     if special_tokens:
-        special_pat = "|".join(
-            re.escape(t) for t in sorted(special_tokens, key=len, reverse=True)
-        )
+        special_pat = "|".join(re.escape(t) for t in sorted(special_tokens, key=len, reverse=True))
         segments = re.split(special_pat, text)
     else:
         segments = [text]
@@ -152,9 +143,7 @@ def _pre_tokenize_star(args: tuple) -> Counter[bytes]:
     return pre_tokenize(*args)
 
 
-def count_pretokens(
-    input_path: str, special_tokens: list[str], num_processes: int | None = None
-) -> Counter[bytes]:
+def count_pretokens(input_path: str, special_tokens: list[str], num_processes: int | None = None) -> Counter[bytes]:
     """Count pre-tokens of the whole file, in parallel over many small chunks.
 
     Args:
@@ -175,15 +164,11 @@ def count_pretokens(
 
     if special_tokens and num_chunks > 1:
         with open(input_path, "rb") as f:
-            boundaries = find_chunk_boundaries(
-                f, num_chunks, special_tokens[0].encode("utf-8")
-            )
+            boundaries = find_chunk_boundaries(f, num_chunks, special_tokens[0].encode("utf-8"))
     else:
         boundaries = [0, file_size]
 
-    args = [
-        (input_path, start, end, special_tokens) for start, end in pairwise(boundaries)
-    ]
+    args = [(input_path, start, end, special_tokens) for start, end in pairwise(boundaries)]
 
     # Small files: skip the cost of starting worker processes
     if len(args) == 1:
@@ -226,6 +211,22 @@ def train_bpe(
         dict[int, bytes]: the vocabulary mapping
         list[tuple[bytes, bytes]]]: list of merges performed
     """
+    # The training loop holds tens of millions of live lists/sets/tuples and allocates
+    # constantly, so Python's cyclic GC keeps re-scanning them: about 2/3 of the merge
+    # time on OWT. Nothing here creates reference cycles, so turn GC off meanwhile.
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        return _train_bpe(input_path, vocab_size, special_tokens)
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+
+def _train_bpe(
+    input_path: str, vocab_size: int, special_tokens: list[str]
+) -> tuple[dict[int, bytes], list[tuple[bytes, bytes]]]:
+    """train_bpe without the GC handling; see train_bpe for arguments."""
     ## Pre-tokenize
     pretoken_counts = count_pretokens(input_path, special_tokens)
 
@@ -250,9 +251,7 @@ def train_bpe(
     # Max-heap of (count, tie-break by bytes). Entries may be stale; they are
     # validated lazily when popped. The stored count is always an upper bound
     # of the real count, because we only push when a count increases.
-    heap = [
-        (-c, _Desc((vocab[a], vocab[b])), (a, b)) for (a, b), c in pair_counts.items()
-    ]
+    heap = [(-c, _Desc((vocab[a], vocab[b])), (a, b)) for (a, b), c in pair_counts.items()]
     heapify(heap)
 
     merges = []
@@ -376,9 +375,7 @@ if __name__ == "__main__":
     }
 
     parser = argparse.ArgumentParser(description="Train BPE tokenizers.")
-    parser.add_argument(
-        "--data_dir", default="data", help="Directory of training files."
-    )
+    parser.add_argument("--data_dir", default="data", help="Directory of training files.")
     parser.add_argument(
         "--output_dir",
         default="cs336_basics/trained_tokenizer",
