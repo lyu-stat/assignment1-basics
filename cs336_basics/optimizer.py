@@ -1,11 +1,12 @@
-from typing import Callable, Iterable
 import math
+from collections.abc import Callable, Iterable
+
 import torch
 
+from cs336_basics.transformer import Embedding
 
-def compute_cross_entropy(
-    logits: torch.Tensor, target_index: torch.Tensor
-) -> torch.Tensor:
+
+def compute_cross_entropy(logits: torch.Tensor, target_index: torch.Tensor) -> torch.Tensor:
     """Compute the cross-entropy loss given logits and target index.
 
     Args:
@@ -17,16 +18,10 @@ def compute_cross_entropy(
     Returns:
         torch.Tensor: cross-entropy loss (scalar).
     """
-    logits_max = torch.max(logits, dim=-1, keepdim=True).values
-    stabilized_logits = logits - logits_max
-    exp_logits = torch.exp(stabilized_logits)
-    exp_logits_sum = torch.sum(exp_logits, dim=-1, keepdim=True)
-    targeted_stabilized_logits = stabilized_logits.gather(
-        dim=-1, index=target_index.unsqueeze(-1)
-    )
-    loss = -targeted_stabilized_logits + torch.log(
-        exp_logits_sum + 1e-9
-    )  # Adding a small constant for numerical stability
+    # loss = -log softmax(logits)[target] = logsumexp(logits) - logits[target];
+    # logsumexp subtracts the max internally, so it is numerically stable.
+    target_logits = logits.gather(dim=-1, index=target_index.unsqueeze(-1)).squeeze(-1)
+    loss = torch.logsumexp(logits, dim=-1) - target_logits
     return torch.mean(loss)  # Return the mean loss over all examples
 
 
@@ -65,6 +60,7 @@ class AdamW(torch.optim.Optimizer):
         #   {"params": list(model.parameters()), "lr": 3e-4, ...}
         # ]
 
+    @torch.no_grad()
     def step(self, closure: Callable | None = None) -> float | None:
         """Performs a single optimization step.
         Args:
@@ -73,7 +69,10 @@ class AdamW(torch.optim.Optimizer):
         Returns:
             float | None: loss value if closure is provided, else None.
         """
-        loss = None if closure is None else closure()
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
         for group in self.param_groups:
             lr = group["lr"]
             weight_decay = group["weight_decay"]
@@ -84,25 +83,26 @@ class AdamW(torch.optim.Optimizer):
                     continue
                 grad = p.grad
                 state = self.state[p]
-                t = state.get("step", 1)
-                m = state.get("m", torch.zeros_like(p))
-                v = state.get("v", torch.zeros_like(p))
-                m = beta1 * m + (1 - beta1) * grad
-                v = beta2 * v + (1 - beta2) * grad * grad
+                if not state:  # Lazy init on the first step
+                    state["step"] = 1
+                    state["m"] = torch.zeros_like(p)
+                    state["v"] = torch.zeros_like(p)
+                t = state["step"]
+                m, v = state["m"], state["v"]
+                # Update the moments in place (no new tensors each step)
+                m.mul_(beta1).add_(grad, alpha=1 - beta1)
+                v.mul_(beta2).addcmul_(grad, grad, value=1 - beta2)
                 lr_t = lr * math.sqrt(1 - beta2**t) / (1 - beta1**t)  # Bias correction
-                p.data -= (lr_t * m) / (
-                    torch.sqrt(v) + eps
-                ) + lr * weight_decay * p.data
-                state["m"] = m
-                state["v"] = v
+                # Decoupled weight decay uses the pre-update parameter, as in the spec
+                if weight_decay != 0:
+                    p.mul_(1 - lr * weight_decay)
+                p.addcdiv_(m, v.sqrt().add_(eps), value=-lr_t)
                 state["step"] = t + 1
 
         return loss
 
 
-def learning_rate_schedule(
-    t: int, lr_max: float, lr_min: float, w_step: int, c_step: int
-) -> float:
+def learning_rate_schedule(t: int, lr_max: float, lr_min: float, w_step: int, c_step: int) -> float:
     """Compute the learning rate at step t using cosine annealing schedule.
 
     Args:
@@ -115,12 +115,43 @@ def learning_rate_schedule(
     Returns:
         float: learning rate at step t
     """
-    lr = lr_max
     if t < w_step:
-        lr = lr_max * t / w_step
-    if w_step <= t < c_step:
+        return lr_max * t / w_step
+    if t < c_step:
         cos_inner = math.pi * (t - w_step) / (c_step - w_step)
-        lr = lr_min + 0.5 * (lr_max - lr_min) * (1 + math.cos(cos_inner))
-    if t >= c_step:
-        lr = lr_min
-    return lr
+        return lr_min + 0.5 * (lr_max - lr_min) * (1 + math.cos(cos_inner))
+    return lr_min
+
+
+def make_param_groups(model: torch.nn.Module, weight_decay: float) -> list[dict]:
+    """Split the model parameters into a group with weight decay and one without.
+
+    Weight decay is applied to the weight matrices only. 1-D parameters (RMSNorm
+    gains) and embedding weights (including an embedding tied to the LM head) get
+    no decay.
+
+    Args:
+        model (torch.nn.Module): the model whose parameters are optimized.
+        weight_decay (float): weight decay coefficient for the decayed group.
+
+    Returns:
+        list[dict]: param groups to pass to the optimizer, decayed group first.
+    """
+    embedding_params = {
+        id(p)
+        for m in model.modules()
+        if isinstance(m, Embedding | torch.nn.Embedding)
+        for p in m.parameters(recurse=False)
+    }
+    decay, no_decay = [], []
+    for p in model.parameters():
+        if not p.requires_grad:
+            continue
+        if p.dim() < 2 or id(p) in embedding_params:
+            no_decay.append(p)
+        else:
+            decay.append(p)
+    return [
+        {"params": decay, "weight_decay": weight_decay},
+        {"params": no_decay, "weight_decay": 0.0},
+    ]

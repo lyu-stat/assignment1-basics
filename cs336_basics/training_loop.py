@@ -3,7 +3,7 @@ import os
 import time
 from collections.abc import Iterable
 from os import PathLike
-from typing import IO, BinaryIO
+from typing import IO, Any, BinaryIO, Self
 
 import numpy as np
 import torch
@@ -26,21 +26,42 @@ def data_loading(
     Returns:
         tuple[torch.Tensor, torch.Tensor]: a pair of tensors (inputs, targets).
     """
-    inputs_array = np.zeros((batch_size, context_length), dtype=np.int64)
-    target_array = np.zeros((batch_size, context_length), dtype=np.int64)
-    # dtype np.int64 corresponds to torch.long
+    device = torch.device(device)
+    # Valid starts are 0..len(x)-context_length-1 (the target needs one extra token);
+    # randint's upper bound is exclusive.
+    starts = np.random.randint(0, len(x) - context_length, size=batch_size)
+    # One fancy-indexed read of (batch_size, context_length + 1) windows; inputs and
+    # targets are the same window shifted by one token.
+    windows = x[starts[:, None] + np.arange(context_length + 1)]
+    windows = torch.from_numpy(windows.astype(np.int64))  # np.int64 corresponds to torch.long
+    if device.type == "cuda":
+        windows = windows.pin_memory().to(device, non_blocking=True)
+    else:
+        windows = windows.to(device)
+    return windows[:, :-1], windows[:, 1:]
 
-    for i in range(batch_size):
-        # Valid starts are 0..len(x)-context_length-1 (the target needs one extra token);
-        # randint's upper bound is exclusive.
-        start_idx = np.random.randint(0, len(x) - context_length)
-        inputs_array[i, :] = x[start_idx : start_idx + context_length]
-        target_array[i, :] = x[start_idx + 1 : start_idx + context_length + 1]
 
-    inputs = torch.tensor(inputs_array, device=device, dtype=torch.long)
-    targets = torch.tensor(target_array, device=device, dtype=torch.long)
+def _get_rng_state() -> dict[str, Any]:
+    """Return the NumPy and torch RNG states, in a form torch.load(weights_only=True) accepts."""
+    state = np.random.get_state(legacy=True)
+    assert isinstance(state, tuple)  # legacy=True gives (name, keys, pos, has_gauss, cached_gaussian)
+    name, keys, pos, has_gauss, cached_gaussian = state
+    rng_state: dict[str, Any] = {
+        "numpy": (name, keys.tolist(), int(pos), int(has_gauss), float(cached_gaussian)),
+        "torch": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        rng_state["cuda"] = torch.cuda.get_rng_state_all()
+    return rng_state
 
-    return inputs, targets
+
+def _set_rng_state(rng_state: dict[str, Any]) -> None:
+    """Restore RNG states saved by `_get_rng_state`."""
+    name, keys, pos, has_gauss, cached_gaussian = rng_state["numpy"]
+    np.random.set_state((name, np.array(keys, dtype=np.uint32), pos, has_gauss, cached_gaussian))
+    torch.set_rng_state(rng_state["torch"].cpu())
+    if "cuda" in rng_state and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all([s.cpu() for s in rng_state["cuda"]])
 
 
 def save_checkpoint(
@@ -50,7 +71,8 @@ def save_checkpoint(
     run_id: str,
     out: str | PathLike | BinaryIO | IO[bytes],
 ) -> None:
-    """Saves a model checkpoint.
+    """Saves a model checkpoint, including the RNG states so a resumed run samples
+    the same batches as an uninterrupted one.
 
     Args:
         model (nn.Module): the model to save.
@@ -64,9 +86,38 @@ def save_checkpoint(
         "optimizer_state_dict": optimizer.state_dict(),
         "iteration": iteration,
         "run_id": run_id,
+        "rng_state": _get_rng_state(),
     }
     torch.save(checkpoint, out)
     print(f"Checkpoint saved to {out} at iteration {iteration}.")
+
+
+def _load_optimizer_state(optimizer: torch.optim.Optimizer, model: nn.Module, state_dict: dict) -> None:
+    """Load an optimizer state dict, also accepting one saved with a different
+    split of param groups (e.g. a single group from before weight-decay groups).
+
+    Per-parameter state is keyed by position in the flattened list of saved
+    groups. A single saved group was built from model.parameters(), so position i
+    is the i-th model parameter.
+    """
+    if len(state_dict["param_groups"]) == len(optimizer.param_groups):
+        optimizer.load_state_dict(state_dict)
+        return
+    if len(state_dict["param_groups"]) != 1:
+        raise ValueError(
+            f"Cannot map {len(state_dict['param_groups'])} saved param groups onto "
+            f"{len(optimizer.param_groups)} optimizer param groups."
+        )
+    params = list(model.parameters())
+    saved_ids = state_dict["param_groups"][0]["params"]
+    if len(saved_ids) != len(params):
+        raise ValueError(
+            f"Saved optimizer state has {len(saved_ids)} parameters but the model has {len(params)}; "
+            "the checkpoint was saved from a different model architecture."
+        )
+    for i, saved in state_dict["state"].items():
+        p = params[int(i)]
+        optimizer.state[p] = {k: (v.to(p.device) if torch.is_tensor(v) else v) for k, v in saved.items()}
 
 
 def load_checkpoint(
@@ -74,7 +125,7 @@ def load_checkpoint(
     model: nn.Module,
     optimizer: torch.optim.Optimizer,
 ) -> tuple[int, str]:
-    """Loads a model checkpoint.
+    """Loads a model checkpoint onto the model's device, whatever device it was saved on.
 
     Args:
         src (str): the source file path.
@@ -84,9 +135,13 @@ def load_checkpoint(
     Returns:
         tuple[int, str]: a tuple containing the iteration and wandb run id.
     """
-    checkpoint = torch.load(src)
+    # Map to CPU first: load_state_dict copies into the model's (and the optimizer's
+    # parameters') device, so a CUDA checkpoint also loads on MPS or CPU.
+    checkpoint = torch.load(src, map_location="cpu")
     model.load_state_dict(checkpoint["model_state_dict"])
-    optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+    _load_optimizer_state(optimizer, model, checkpoint["optimizer_state_dict"])
+    if "rng_state" in checkpoint:  # Older checkpoints have none
+        _set_rng_state(checkpoint["rng_state"])
     print(f"Checkpoint loaded from {src} at iteration {checkpoint['iteration']}.")
     return checkpoint["iteration"], checkpoint["run_id"]
 
@@ -130,76 +185,80 @@ def estimate_val_loss(
     Returns:
         tuple[float, float]: a tuple containing the average validation loss and perplexity.
     """
-    total_loss = 0.0
-    with torch.no_grad():  # Ask PyTorch not to create computation graphs
-        for _ in range(eval_iters):
-            val_inputs, val_targets = data_loading(val_dataset, batch_size, context_length, device)
-            val_logits = model(val_inputs)
-            val_loss = compute_cross_entropy(val_logits, val_targets)
-            total_loss += float(val_loss.item())
+    was_training = model.training
+    model.eval()
+    total_loss = torch.zeros((), device=device)
+    try:
+        with torch.no_grad():  # Ask PyTorch not to create computation graphs
+            for _ in range(eval_iters):
+                val_inputs, val_targets = data_loading(val_dataset, batch_size, context_length, device)
+                val_logits = model(val_inputs)
+                total_loss += compute_cross_entropy(val_logits, val_targets)  # Stays on device: no sync
+    finally:
+        model.train(was_training)
+    mean_loss = total_loss.item() / eval_iters  # Single sync
     if perplexity:
-        return total_loss / eval_iters, math.exp(total_loss / eval_iters)
-    return total_loss / eval_iters, 0.0
+        return mean_loss, math.exp(mean_loss)
+    return mean_loss, 0.0
 
 
-def gradient_clipping(params: list[nn.Parameter], max_norm: float) -> None:
-    """Clip the gradients of the given parameters to have a maximum norm of max_norm.
-
-    Args:
-        params (list[torch.Tensor]): list of the model parameters
-        max_norm (float): maximum allowed norm for the gradients
-    """
-    total_norm = 0.0
-    for p in params:
-        grad = p.grad
-        if grad is not None:
-            grad_norm = torch.norm(grad).item()
-            total_norm += grad_norm**2
-    total_norm = math.sqrt(total_norm)
-
-    if total_norm > max_norm:
-        clip_coef = max_norm / (total_norm + 1e-6)
-        for p in params:
-            if p.grad is not None:  # Be safe for in-place operations
-                p.grad *= clip_coef
-
-
-def _accumulate_tensor_stats(tensor: torch.Tensor, tss: float, total_numel: int) -> tuple[float, int]:
-    """Accumulate the total sum of squares of the elements of the tensor
-    and accumulate the total number of elements.
+def _sum_of_squares(tensors: Iterable[torch.Tensor]) -> tuple[torch.Tensor, int]:
+    """Sum of squares of all elements of the tensors, kept on device (no sync).
 
     Args:
-        tensor (torch.Tensor): input tensor.
-        tss (float): total sum of squares accumulated so far.
-        total_numel (int): total number of elements counted so far.
+        tensors (Iterable[torch.Tensor]): the tensors (all on one device).
 
     Returns:
-        tuple[float, int]: a tuple containing the updated total sum of squares
-          and total number of elements.
+        tuple[torch.Tensor, int]: float32 scalar tensor with the total sum of
+            squares, and the total number of elements.
     """
-    # Detach tensor from computation graph and convert to float32 for numerical stability
-    tensor_float = tensor.detach().to(torch.float32)
-    tss += torch.sum(tensor_float**2).item()
-    total_numel += tensor_float.numel()
-    return tss, total_numel
+    sums = []
+    total_numel = 0
+    for tensor in tensors:
+        sums.append(tensor.detach().to(torch.float32).square().sum())
+        total_numel += tensor.numel()
+    if not sums:
+        return torch.zeros(()), 0
+    return torch.stack(sums).sum(), total_numel
 
 
-def compute_parameter_norms(parameters: Iterable[nn.Parameter]) -> tuple[float, float]:
+def gradient_clipping(params: Iterable[nn.Parameter], max_norm: float) -> torch.Tensor:
+    """Clip the gradients of the given parameters to have a maximum norm of max_norm.
+
+    Runs entirely on device: the scale factor is min(1, max_norm / norm), so there
+    is no `if` on the norm and no CPU-GPU sync.
+
+    Args:
+        params (Iterable[nn.Parameter]): the model parameters
+        max_norm (float): maximum allowed norm for the gradients
+
+    Returns:
+        torch.Tensor: the total L2 norm of the gradients before clipping (scalar).
+    """
+    grads = [p.grad for p in params if p.grad is not None]
+    if not grads:
+        return torch.zeros(())
+    tss, _ = _sum_of_squares(grads)
+    total_norm = tss.sqrt()
+    clip_coef = torch.clamp(max_norm / (total_norm + 1e-6), max=1.0)
+    for g in grads:
+        g.mul_(clip_coef.to(g.dtype))
+    return total_norm
+
+
+def compute_parameter_norms(parameters: Iterable[torch.Tensor]) -> tuple[float, float]:
     """Compute L2 norm and RMS norm for all model parameters combined.
 
     Args:
-        parameters (Iterable[nn.Parameter]): parameters of the model.
+        parameters (Iterable[torch.Tensor]): parameters of the model (or any tensors).
 
     Returns:
         tuple[float, float]: a tuple containing the L2 norm and RMS norm.
     """
-    tss = 0.0
-    total_numel = 0
-    for param in parameters:
-        tss, total_numel = _accumulate_tensor_stats(param, tss, total_numel)
-    l2_norm = math.sqrt(tss)
-    rms_norm = math.sqrt(tss / total_numel) if total_numel > 0 else 0.0
-    return l2_norm, rms_norm
+    tss, total_numel = _sum_of_squares(parameters)
+    tss_value = tss.item()  # Single sync
+    rms_norm = math.sqrt(tss_value / total_numel) if total_numel > 0 else 0.0
+    return math.sqrt(tss_value), rms_norm
 
 
 def compute_gradient_norms(parameters: Iterable[nn.Parameter]) -> tuple[float, float]:
@@ -211,139 +270,89 @@ def compute_gradient_norms(parameters: Iterable[nn.Parameter]) -> tuple[float, f
     Returns:
         tuple[float, float]: a tuple containing the L2 norm and RMS norm of the gradients.
     """
-    tss = 0.0
-    total_numel = 0
-    for param in parameters:
-        if param.grad is not None:
-            tss, total_numel = _accumulate_tensor_stats(param.grad, tss, total_numel)
-    l2_norm = math.sqrt(tss)
-    rms_norm = math.sqrt(tss / total_numel) if total_numel > 0 else 0.0
-    return l2_norm, rms_norm
+    return compute_parameter_norms(p.grad for p in parameters if p.grad is not None)
 
 
-def _accumulate_output_stats(output: object, tss: float, total_numel: int) -> tuple[float, int]:
-    """Accumulate the total sum of squares of all tensors within the output and
-    accumulate total number of elements within the output
-
-    Args:
-        output (object): output from a forward hook.
-        tss (float): total sum of squares accumulated so far.
-        total_numel (int): total number of elements counted so far.
-
-    Returns:
-        tuple[float, int]: a tuple containing the updated total sum of squares
-          and total number of elements.
-    """
+def _output_tensors(output: object) -> list[torch.Tensor]:
+    """Flatten the tensors in a module output (a tensor, or a tuple/list/dict of them)."""
     if torch.is_tensor(output):
-        return _accumulate_tensor_stats(output, tss, total_numel)
-    if isinstance(output, (tuple, list)):
-        for item in output:
-            tss, total_numel = _accumulate_output_stats(item, tss, total_numel)
+        return [output]
+    if isinstance(output, tuple | list):
+        return [t for item in output for t in _output_tensors(item)]
     if isinstance(output, dict):
-        for item in output.values():
-            tss, total_numel = _accumulate_output_stats(item, tss, total_numel)
-    return tss, total_numel
+        return [t for item in output.values() for t in _output_tensors(item)]
+    return []
 
 
-class ActivationNormTracker:
-    """Track RMS norm of all activations combined during training."""
+class ActivationNorms:
+    """Measure activation RMS norms during one forward pass.
+
+    Use it as a context manager around the forward pass of a step whose norms
+    you want to log, then read the results:
+
+        with ActivationNorms(model) as activation_norms:
+            logits = model(inputs)
+        total_rms, per_module_rms = activation_norms.rms_norms()
+
+    Hooks exist only inside the `with` block, so ordinary steps and validation
+    pay nothing. Sums of squares stay on device, and `rms_norms` reads them all
+    with a single sync.
+    """
 
     def __init__(self, model: nn.Module) -> None:
-        """Initialize the activation norm tracker.
+        """Initialize the activation norm measurement.
 
         Args:
-            model (nn.Module): model to track activations for.
+            model (nn.Module): model to measure activations for.
         """
-        self._handles = []
-        self._tss = 0.0
-        self._total_numel = 0
-        for name, module in model.named_modules():
+        self._model = model
+        self._handles: list[torch.utils.hooks.RemovableHandle] = []
+        self._sums: dict[str, list[torch.Tensor]] = {}
+        self._numels: dict[str, int] = {}
+        self._leaf_names: set[str] = set()
+
+    def __enter__(self) -> Self:
+        for name, module in self._model.named_modules():
             if not name:
                 continue  # Skip the top-level module
-            if len(list(module.children())) > 0:
-                continue  # Skip non-leaf modules
-            self._handles.append(module.register_forward_hook(self._hook))
+            self._sums[name] = []
+            self._numels[name] = 0
+            if len(list(module.children())) == 0:
+                self._leaf_names.add(name)
+            self._handles.append(module.register_forward_hook(self._make_hook(name)))
+        return self
 
-    def _hook(self, module: nn.Module, input: tuple, output: torch.Tensor) -> None:
-        """The hook function to register to the module.
-
-        Args:
-            module (nn.Module): module being hooked.
-            input (tuple): inputs to the module.
-            output (torch.Tensor): output from the module.
-        """
-        self._tss, self._total_numel = _accumulate_output_stats(output, self._tss, self._total_numel)
-
-    def reset(self) -> None:
-        """Reset the tracker statistics."""
-        self._tss = 0.0
-        self._total_numel = 0
-
-    def get_rms_norm(self) -> float:
-        """Get the RMS norm of the tracked activations.
-
-        Returns:
-            float: RMS norm of the tracked activations.
-        """
-        return math.sqrt(self._tss / self._total_numel) if self._total_numel > 0 else 0.0
-
-    def close(self) -> None:
-        """Remove all registered hooks."""
+    def __exit__(self, *exc_info: object) -> None:
         for handle in self._handles:
             handle.remove()
         self._handles = []
 
-
-class ActivationPerModuleNormTracker:
-    """Track RMS norm of the activation of each module during model training."""
-
-    def __init__(self, model: nn.Module) -> None:
-        """Initialize the per-module activation norm tracker.
-
-        Args:
-            model (nn.Module): model to track activations for.
-        """
-        self._handles = []
-        self._module_stats = {}
-        for name, module in model.named_modules():
-            if not name:
-                continue  # Skip the top-level module
-            self._module_stats[name] = {"tss": 0.0, "total_numel": 0}
-            self._handles.append(module.register_forward_hook(self._make_hook(name)))
-
     def _make_hook(self, module_name: str):
-        """Make the hook function for the given module.
+        """Make the forward hook that records the output of the given module."""
 
-        Args:
-            module_name (str): name of the module to make the hook for.
-        """
-
-        def _hook(module: nn.Module, input: tuple, output: torch.Tensor) -> None:
-            stats = self._module_stats[module_name]
-            stats["tss"], stats["total_numel"] = _accumulate_output_stats(output, stats["tss"], stats["total_numel"])
+        def _hook(module: nn.Module, input: tuple, output: object) -> None:
+            tss, numel = _sum_of_squares(_output_tensors(output))
+            if numel:
+                self._sums[module_name].append(tss)
+                self._numels[module_name] += numel
 
         return _hook
 
-    def reset(self) -> None:
-        """Reset the tracker statistics."""
-        for stats in self._module_stats.values():
-            stats["tss"] = 0.0
-            stats["total_numel"] = 0
-
-    def get_rms_norms(self) -> dict[str, float]:
-        """Get the RMS norm of the tracked activations for each module.
+    def rms_norms(self) -> tuple[float, dict[str, float]]:
+        """Return the RMS norm of all leaf-module activations combined, and the RMS
+        norm of each module's activations.
 
         Returns:
-            dict[str, float]: a dictionary mapping module names to their RMS norms.
+            tuple[float, dict[str, float]]: (combined leaf RMS norm, {module name: RMS norm}).
         """
-        rms_norms = {}
-        for name, stats in self._module_stats.items():
-            total_numel = stats["total_numel"]
-            rms_norms[name] = math.sqrt(stats["tss"] / total_numel) if total_numel > 0 else 0.0
-        return rms_norms
-
-    def close(self) -> None:
-        """Remove all registered hooks."""
-        for handle in self._handles:
-            handle.remove()
-        self._handles = []
+        names = [n for n in self._sums if self._numels[n] > 0]
+        if not names:
+            return 0.0, {n: 0.0 for n in self._sums}
+        # One stack and one .tolist(): a single sync for every module
+        tss_values = torch.stack([torch.stack(self._sums[n]).sum() for n in names]).tolist()
+        tss_by_name = dict(zip(names, tss_values))
+        per_module = {n: math.sqrt(tss_by_name[n] / self._numels[n]) if n in tss_by_name else 0.0 for n in self._sums}
+        leaf_tss = sum(tss_by_name.get(n, 0.0) for n in self._leaf_names)
+        leaf_numel = sum(self._numels[n] for n in self._leaf_names)
+        total = math.sqrt(leaf_tss / leaf_numel) if leaf_numel > 0 else 0.0
+        return total, per_module

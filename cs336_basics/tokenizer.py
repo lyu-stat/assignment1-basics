@@ -427,16 +427,6 @@ def encode_file_stream(
     return num_tokens
 
 
-def save_numpy_array(array: np.ndarray, output_filepath: str) -> None:
-    """Save a NumPy array to a .npy file.
-
-    Args:
-        array (np.ndarray): the NumPy array to save
-        output_filepath (str): path of the output .npy file
-    """
-    np.save(output_filepath, array)
-
-
 if __name__ == "__main__":
     SPECIAL_TOKENS = ["<|endoftext|>"]
     TOKENIZER_DIR = "cs336_basics/trained_tokenizer"
