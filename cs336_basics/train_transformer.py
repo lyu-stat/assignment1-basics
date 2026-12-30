@@ -113,6 +113,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--dataset_name", type=str, help="Name of the dataset.")
     parser.add_argument(
+        "--model_name",
+        type=str,
+        default="transformer",
+        help="Model name used in the checkpoint directory name.",
+    )
+    parser.add_argument(
         "--checkpoint_to_load",
         type=str,
         default="",
@@ -190,9 +196,10 @@ def main() -> None:
         train_dataset = dataset[:split_idx]
         val_dataset = dataset[split_idx:]
 
-    # Load checkpoint if provided
     start_step = 1
     run_id = ""
+
+    # Load checkpoint if provided
     prior_elapsed = 0.0  # Training seconds spent before this process, from the checkpoint
     if args.checkpoint_to_load:
         start_step, run_id, prior_elapsed = load_training_state(args.checkpoint_to_load, transformer_model, optimizer)
@@ -219,7 +226,7 @@ def main() -> None:
     if args.checkpoint_to_load:
         checkpoint_path = os.path.dirname(args.checkpoint_to_load)
     else:
-        checkpoint_path = make_checkpoint_dir(run, "transformer", args.dataset_name, args.checkpoint_dir)
+        checkpoint_path = make_checkpoint_dir(run, args.model_name, args.dataset_name, args.checkpoint_dir)
 
     model_parameters = list(transformer_model.parameters())
 
