@@ -1,7 +1,8 @@
 import math
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 
 import torch
+from torch.optim.optimizer import ParamsT
 
 from cs336_basics.transformer import Embedding
 
@@ -30,7 +31,7 @@ class AdamW(torch.optim.Optimizer):
 
     def __init__(
         self,
-        params: Iterable[torch.Tensor],
+        params: ParamsT,
         lr: float,
         weight_decay: float,
         betas: tuple[float, float] = (0.9, 0.999),
@@ -39,7 +40,8 @@ class AdamW(torch.optim.Optimizer):
         """Initialize the AdamW optimizer.
 
         Args:
-            params (Itarable[torch.Tensor]): the parameters to optimize.
+            params (ParamsT): the parameters to optimize, or param groups (dicts)
+                such as make_param_groups returns.
             lr (float): learning rate.
             weight_decay (float): weight decay coefficient.
             betas (tuple[float, float]): (first moment coefficient,
