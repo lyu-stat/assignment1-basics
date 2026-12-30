@@ -73,7 +73,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--training_loss_interval",
         type=int,
-        default=10,
+        default=100,
         help="Interval for logging training loss.",
     )
     parser.add_argument(
@@ -96,7 +96,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--norm_interval",
         type=int,
-        default=10,
+        default=100,
         help="Interval for logging activation, gradient, and parameter norms.",
     )
     parser.add_argument(
@@ -111,12 +111,24 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_CHECKPOINT_DIR,
         help="Directory to save checkpoints. Defaults to cs336_basics/checkpoints.",
     )
-    parser.add_argument("--dataset_name", type=str, default="TinyStories", help="Name of the dataset.")
+    parser.add_argument("--dataset_name", type=str, help="Name of the dataset.")
     parser.add_argument(
         "--checkpoint_to_load",
         type=str,
         default="",
         help="Checkpoint to load.",
+    )
+    parser.add_argument(
+        "--notes",
+        type=str,
+        default=None,
+        help="Notes for the wandb run. On resume, replaces the run's notes only if given.",
+    )
+    # Debugging
+    parser.add_argument(
+        "--overfit_batch",
+        action="store_true",
+        help="Debug: train on one fixed batch at every step; a working model drives its loss near 0.",
     )
     args = parser.parse_args()
     if args.max_steps is None and args.max_time is None:
@@ -196,11 +208,13 @@ def main() -> None:
             project="cs336-basics-transformer-training",
             id=run_id,
             resume="must",
+            notes=args.notes,
         )
     else:
         run = wandb.init(
             project="cs336-basics-transformer-training",
             config=vars(args),
+            notes=args.notes,
         )
     if args.checkpoint_to_load:
         checkpoint_path = os.path.dirname(args.checkpoint_to_load)
@@ -218,13 +232,22 @@ def main() -> None:
     def elapsed_time() -> float:
         return prior_elapsed + (time.perf_counter() - loop_start)
 
+    # Debug mode: sample one batch and reuse it at every step
+    fixed_batch = None
+    if args.overfit_batch:
+        fixed_batch = data_loading(train_dataset, args.batch_size, args.context_length, training_device)
+        print("Debug: overfitting one fixed batch; validation loss still uses the validation set.")
+
     # Training loop
     steps = itertools.count(start_step) if args.max_steps is None else range(start_step, args.max_steps + 1)
     for t in steps:
         log_norms = (t == 1) or (t % args.norm_interval == 0)
 
         # Get batch data
-        inputs, targets = data_loading(train_dataset, args.batch_size, args.context_length, training_device)
+        if fixed_batch is not None:
+            inputs, targets = fixed_batch
+        else:
+            inputs, targets = data_loading(train_dataset, args.batch_size, args.context_length, training_device)
 
         # Forward pass and compute loss. Activation norms are measured only on
         # steps that log them.
