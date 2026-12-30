@@ -1,7 +1,9 @@
 """This script will take the tokenized data and train a transformer model on it."""
 
 import argparse
+import itertools
 import os
+import time
 
 import numpy as np
 import torch
@@ -20,7 +22,7 @@ from cs336_basics.training_loop import (
     data_loading,
     estimate_val_loss,
     gradient_clipping,
-    load_checkpoint,
+    load_training_state,
     make_checkpoint_dir,
     save_checkpoint,
 )
@@ -44,7 +46,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--d_model", type=int, default=1600, help="Dimension of the model.")
     parser.add_argument("--theta", type=float, default=1e4, help="Theta hyperparameter for RoPE.")
     # Optimizer hyperparameters
-    parser.add_argument("--max_steps", type=int, default=10000, help="Number of training steps.")
+    # Stopping: give --max_steps, --max_time or both; training stops at whichever comes first.
+    parser.add_argument("--max_steps", type=int, default=None, help="Maximum number of training steps.")
+    parser.add_argument(
+        "--max_time",
+        type=float,
+        default=None,
+        help="Maximum training wall-clock time in minutes, counted across resumes from checkpoints.",
+    )
     parser.add_argument(
         "--weight_decay",
         type=float,
@@ -109,7 +118,22 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="Checkpoint to load.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.max_steps is None and args.max_time is None:
+        parser.error("give --max_steps, --max_time, or both")
+    if args.max_steps is not None and args.max_steps < 1:
+        parser.error("--max_steps must be at least 1")
+    if args.max_time is not None and not args.max_time > 0:  # Also rejects nan, which would never stop
+        parser.error("--max_time must be positive")
+    return args
+
+
+def _synchronize(device: torch.device) -> None:
+    """Wait for queued GPU work, so a wall-clock reading covers it."""
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elif device.type == "mps":
+        torch.mps.synchronize()
 
 
 def main() -> None:
@@ -157,10 +181,14 @@ def main() -> None:
     # Load checkpoint if provided
     start_step = 1
     run_id = ""
+    prior_elapsed = 0.0  # Training seconds spent before this process, from the checkpoint
     if args.checkpoint_to_load:
-        start_step, run_id = load_checkpoint(args.checkpoint_to_load, transformer_model, optimizer)
+        start_step, run_id, prior_elapsed = load_training_state(args.checkpoint_to_load, transformer_model, optimizer)
         start_step = start_step + 1
-        assert start_step <= args.max_steps, "Checkpoint step exceeds max steps."
+        if args.max_steps is not None:
+            assert start_step <= args.max_steps, "Checkpoint step exceeds max steps."
+        if args.max_time is not None:
+            assert prior_elapsed < args.max_time * 60, "Checkpoint training time exceeds max time."
 
     # Initialize Weights & Biases logging
     if run_id:
@@ -181,8 +209,18 @@ def main() -> None:
 
     model_parameters = list(transformer_model.parameters())
 
+    # Training wall-clock time: counted from here (setup excluded) and added to the
+    # time of earlier runs saved in the checkpoint. Read without a GPU sync, so it can
+    # trail the GPU by the few steps still queued.
+    max_time_s = args.max_time * 60 if args.max_time is not None else None
+    loop_start = time.perf_counter()
+
+    def elapsed_time() -> float:
+        return prior_elapsed + (time.perf_counter() - loop_start)
+
     # Training loop
-    for t in range(start_step, args.max_steps + 1):
+    steps = itertools.count(start_step) if args.max_steps is None else range(start_step, args.max_steps + 1)
+    for t in steps:
         log_norms = (t == 1) or (t % args.norm_interval == 0)
 
         # Get batch data
@@ -212,8 +250,9 @@ def main() -> None:
         # Log training loss
         if (t == 1) or (t % args.training_loss_interval == 0):
             loss_value = loss.item()
-            run.log({"training_loss": loss_value}, step=t)
-            print(f"Step {t}: Loss = {loss_value:.4f}")
+            elapsed_minutes = elapsed_time() / 60
+            run.log({"training_loss": loss_value, "elapsed_minutes": elapsed_minutes}, step=t)
+            print(f"Step {t}: Loss = {loss_value:.4f}, Elapsed = {elapsed_minutes:.2f} min")
 
         # Log validation loss
         if (t == 1) or (t % args.validation_loss_interval == 0):
@@ -260,25 +299,36 @@ def main() -> None:
         # Update model parameters
         optimizer.step()
 
-        # Save intermediate checkpoints; the final model is saved after the loop
-        if t % args.checkpoint_interval == 0 and t != args.max_steps:
+        # Stop at max_steps or once out of time; the final model is saved after the loop
+        if t == args.max_steps or (max_time_s is not None and elapsed_time() >= max_time_s):
+            break
+
+        # Save intermediate checkpoints
+        if t % args.checkpoint_interval == 0:
             save_checkpoint(
                 transformer_model,
                 optimizer,
                 t,
                 run.id,
                 f"{checkpoint_path}/checkpoint_step_{t}.pt",
+                elapsed_time=elapsed_time(),
             )
 
-    # Always save the final model, whether or not max_steps is a multiple of checkpoint_interval
+    # Always save the final model, at whichever limit stopped training
+    _synchronize(training_device)
+    total_elapsed = elapsed_time()
     save_checkpoint(
         transformer_model,
         optimizer,
-        args.max_steps,
+        t,
         run.id,
         f"{checkpoint_path}/final_model.pt",
+        elapsed_time=total_elapsed,
     )
     print("Final model saved.")
+    run.summary["final_step"] = t
+    run.summary["training_hours"] = total_elapsed / 3600
+    print(f"Trained to step {t} in {total_elapsed / 60:.2f} min ({total_elapsed / 3600:.3f} h).")
 
     # Finish Weights & Biases run
     run.finish()

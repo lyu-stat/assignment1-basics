@@ -70,6 +70,7 @@ def save_checkpoint(
     iteration: int,
     run_id: str,
     out: str | PathLike | BinaryIO | IO[bytes],
+    elapsed_time: float = 0.0,
 ) -> None:
     """Saves a model checkpoint, including the RNG states so a resumed run samples
     the same batches as an uninterrupted one, and the model's constructor arguments
@@ -81,6 +82,8 @@ def save_checkpoint(
         iteration (int): the current training iteration.
         run_id (str): the wandb run id.
         out (str): the output file path.
+        elapsed_time (float): training wall-clock seconds so far, so a resumed run
+            keeps counting toward its time limit.
     """
     checkpoint = {
         "model_state_dict": model.state_dict(),
@@ -88,6 +91,7 @@ def save_checkpoint(
         "iteration": iteration,
         "run_id": run_id,
         "rng_state": _get_rng_state(),
+        "elapsed_time": elapsed_time,
     }
     model_config = getattr(model, "config", None)
     if isinstance(model_config, dict):  # e.g. TransformerLM.config, so generation can rebuild the model
@@ -139,6 +143,21 @@ def load_checkpoint(
     Returns:
         tuple[int, str]: a tuple containing the iteration and wandb run id.
     """
+    iteration, run_id, _elapsed_time = load_training_state(src, model, optimizer)
+    return iteration, run_id
+
+
+def load_training_state(
+    src: str | PathLike | BinaryIO | IO[bytes],
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+) -> tuple[int, str, float]:
+    """Like load_checkpoint, but also returns the training wall-clock seconds saved
+    with the checkpoint (0.0 for checkpoints saved without it).
+
+    Returns:
+        tuple[int, str, float]: the iteration, wandb run id and elapsed training seconds.
+    """
     # Map to CPU first: load_state_dict copies into the model's (and the optimizer's
     # parameters') device, so a CUDA checkpoint also loads on MPS or CPU.
     checkpoint = torch.load(src, map_location="cpu")
@@ -147,7 +166,7 @@ def load_checkpoint(
     if "rng_state" in checkpoint:  # Older checkpoints have none
         _set_rng_state(checkpoint["rng_state"])
     print(f"Checkpoint loaded from {src} at iteration {checkpoint['iteration']}.")
-    return checkpoint["iteration"], checkpoint["run_id"]
+    return checkpoint["iteration"], checkpoint["run_id"], float(checkpoint.get("elapsed_time", 0.0))
 
 
 def make_checkpoint_dir(run, model_name: str, dataset: str, base_dir: str) -> str:
