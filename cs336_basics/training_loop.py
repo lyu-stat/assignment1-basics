@@ -72,7 +72,8 @@ def save_checkpoint(
     out: str | PathLike | BinaryIO | IO[bytes],
 ) -> None:
     """Saves a model checkpoint, including the RNG states so a resumed run samples
-    the same batches as an uninterrupted one.
+    the same batches as an uninterrupted one, and the model's constructor arguments
+    (`model.config`) when it has them.
 
     Args:
         model (nn.Module): the model to save.
@@ -88,6 +89,9 @@ def save_checkpoint(
         "run_id": run_id,
         "rng_state": _get_rng_state(),
     }
+    model_config = getattr(model, "config", None)
+    if isinstance(model_config, dict):  # e.g. TransformerLM.config, so generation can rebuild the model
+        checkpoint["model_config"] = model_config
     torch.save(checkpoint, out)
     print(f"Checkpoint saved to {out} at iteration {iteration}.")
 

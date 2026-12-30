@@ -274,6 +274,67 @@ def scaled_dot_product_attention(
     return attention_weights @ v
 
 
+class KVCache:
+    """Keys and values of the tokens seen so far, for one attention layer.
+
+    During generation each new token only needs its own query, key and value:
+    the keys and values of earlier tokens do not change, so they are kept here
+    instead of being recomputed every step.
+
+    Inference only: a preallocated cache (max_len set) is written in place, so
+    backpropagating through more than one cached forward pass fails.
+    """
+
+    def __init__(self, max_len: int | None = None) -> None:
+        """Initialize an empty cache.
+
+        Args:
+            max_len (int | None): if given, buffers for max_len positions are
+                allocated on the first update and new keys and values are written
+                into them in place. If None, the cache grows by concatenation,
+                which copies everything cached on every update.
+        """
+        self.max_len = max_len
+        self.k: torch.Tensor | None = None  # (batch, heads, max_len or cached_len, d_k)
+        self.v: torch.Tensor | None = None  # (batch, heads, max_len or cached_len, d_v)
+        self._length = 0
+
+    @property
+    def length(self) -> int:
+        """Number of cached token positions."""
+        return self._length
+
+    def update(self, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Append the new keys and values and return all of them.
+
+        Args:
+            k (torch.Tensor): new keys of shape (batch, heads, new_len, d_k).
+            v (torch.Tensor): new values of shape (batch, heads, new_len, d_v).
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]: keys and values of every cached position.
+        """
+        start, end = self._length, self._length + k.shape[-2]
+        if self.max_len is None:  # Grow by concatenation
+            if self.k is None or self.v is None:
+                self.k, self.v = k, v
+            else:
+                self.k = torch.cat([self.k, k], dim=-2)
+                self.v = torch.cat([self.v, v], dim=-2)
+            self._length = end
+            return self.k, self.v
+
+        if end > self.max_len:
+            raise ValueError(f"KV cache holds {self.max_len} positions; cannot store {end}.")
+        if self.k is None or self.v is None:  # Allocate once, on the first update
+            self.k = k.new_empty((*k.shape[:-2], self.max_len, k.shape[-1]))
+            self.v = v.new_empty((*v.shape[:-2], self.max_len, v.shape[-1]))
+        self.k[..., start:end, :] = k  # Write in place: no copy of the cached part
+        self.v[..., start:end, :] = v
+        self._length = end
+        return self.k[..., :end, :], self.v[..., :end, :]
+
+
 class MultiHeadSelfAttention(nn.Module):
     """Compute causal muti-head self-attention with RoPE."""
 
@@ -334,19 +395,34 @@ class MultiHeadSelfAttention(nn.Module):
         """See `scaled_dot_product_attention`."""
         return scaled_dot_product_attention(q, k, v, mask)
 
-    def forward(self, x: torch.Tensor, token_positions: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        token_positions: torch.Tensor | None = None,
+        kv_cache: KVCache | None = None,
+    ) -> torch.Tensor:
         """Forward pass of the MultiHeadSelfAttention layer.
 
         Args:
             x (torch.Tensor): input tensor of shape (batch_size, sequence_length, d_model).
             token_positions (torch.Tensor | None): positions of shape (..., seq_len),
-                e.g. (seq_len,) or (batch_size, seq_len). None means 0..seq_len-1.
+                e.g. (seq_len,) or (batch_size, seq_len). None means 0..seq_len-1, or,
+                with a non-empty kv_cache, the positions right after the cached ones.
+            kv_cache (KVCache | None): keys and values of earlier tokens. When given,
+                x holds only the new tokens; their keys and values are appended to
+                the cache and they attend to every cached token and to each other
+                causally.
 
         Returns:
             torch.Tensor: output tensor of shape (batch_size, sequence_length, d_model).
         """
         seq_len = x.shape[-2]
-        causal_mask = self.causal_mask[:seq_len, :seq_len]
+        past_len = kv_cache.length if kv_cache is not None else 0
+        total_len = past_len + seq_len
+        # Rows are the new queries (positions past_len..total_len-1), columns all keys
+        causal_mask = self.causal_mask[past_len:total_len, :total_len]
+        if token_positions is None and past_len > 0:
+            token_positions = torch.arange(past_len, total_len, device=x.device)
 
         # Compute query, key, value projections in one matmul
         q, k, v = self.w_qkv(x).chunk(3, dim=-1)
@@ -368,6 +444,10 @@ class MultiHeadSelfAttention(nn.Module):
                 token_positions = token_positions.unsqueeze(-2)
             q_heads = self.rope(q_heads, token_positions)
             k_heads = self.rope(k_heads, token_positions)
+
+        # Attend to the cached keys and values as well as the new ones
+        if kv_cache is not None:
+            k_heads, v_heads = kv_cache.update(k_heads, v_heads)
 
         # Compute scaled dot-product attention for each head
         attention_outputs = self._scaled_dot_product_attention(q_heads, k_heads, v_heads, causal_mask)
@@ -404,20 +484,26 @@ class TransformerBlock(nn.Module):
         self.rmsnorm2 = RMSNorm(d_model)
         self.ffn = PositionWiseFeedForward(d_model, d_ff)
 
-    def forward(self, x: torch.Tensor, token_positions: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        token_positions: torch.Tensor | None = None,
+        kv_cache: KVCache | None = None,
+    ) -> torch.Tensor:
         """Forward pass of one transformer block.
 
         Args:
             x (torch.Tensor): input tensor of shape (batch_size, sequence_length, d_model).
             token_positions (torch.Tensor | None, optional): positions of shape (..., seq_len),
                 e.g. (seq_len,) or (batch_size, seq_len). None means 0..seq_len-1.
+            kv_cache (KVCache | None): this block's attention cache (see MultiHeadSelfAttention).
 
         Returns:
             torch.Tensor: output tensor of shape (batch_size, sequence_length, d_model).
         """
         # Multi-head self-attention sublayer
         x_normed1 = self.rmsnorm1(x)
-        mhsa_output = self.mhsa(x_normed1, token_positions)
+        mhsa_output = self.mhsa(x_normed1, token_positions, kv_cache)
         x = x + mhsa_output
 
         # Position-wise feedforward sublayer
@@ -462,6 +548,10 @@ class TransformerLM(nn.Module):
         self.context_length = context_length
         self.d_model = d_model
         self.tie_weights = tie_weights
+        self.num_heads = num_heads
+        self.theta = theta
+        self.vocab_size = vocab_size
+        self.num_layers = num_layers
         self.token_embedding = Embedding(vocab_size, d_model, std=d_model**-0.5 if tie_weights else 1.0)
         if d_ff is None:
             self.d_ff = 64 * math.ceil(8 / 3 * d_model / 64)
@@ -489,23 +579,59 @@ class TransformerLM(nn.Module):
         else:
             self.output_projection = Linear(d_model, vocab_size)
 
-    def forward(self, x: torch.Tensor, token_positions: torch.Tensor | None = None) -> torch.Tensor:
+    @property
+    def config(self) -> dict:
+        """The constructor arguments, so a checkpoint can rebuild this model."""
+        return {
+            "d_model": self.d_model,
+            "num_heads": self.num_heads,
+            "theta": self.theta,
+            "vocab_size": self.vocab_size,
+            "context_length": self.context_length,
+            "num_layers": self.num_layers,
+            "d_ff": self.d_ff,
+            "tie_weights": self.tie_weights,
+        }
+
+    def new_kv_caches(self) -> list[KVCache]:
+        """Return one empty KV cache per transformer block, to pass to forward.
+
+        Each cache preallocates context_length positions on its first update.
+        """
+        return [KVCache(max_len=self.context_length) for _ in self.layers]
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        token_positions: torch.Tensor | None = None,
+        kv_caches: list[KVCache] | None = None,
+    ) -> torch.Tensor:
         """Forward pass of the Transformer language model.
 
         Args:
             x (torch.Tensor): input tensor of shape (batch_size, sequence_length).
             token_positions (torch.Tensor | None): positions of shape (..., seq_len),
                 e.g. (seq_len,) or (batch_size, seq_len). None means 0..seq_len-1.
+            kv_caches (list[KVCache] | None): one cache per block, from new_kv_caches().
+                When given, x holds only the tokens after the cached ones, and the
+                caches are extended with them. The cached plus new length must not
+                exceed context_length.
 
         Returns:
             torch.Tensor: output tensor of shape (batch_size, sequence_length, vocab_size).
         """
+        if kv_caches is not None:
+            assert len(kv_caches) == len(self.layers), "Need one KV cache per layer"
+            assert (
+                kv_caches[0].length + x.shape[-1] <= self.context_length
+            ), "Cached plus new tokens exceed context_length"
+
         # Token embedding
         x = self.token_embedding(x)
 
         # Transformer blocks
-        for layer in self.layers:
-            x = layer(x, token_positions)
+        for i, layer in enumerate(self.layers):
+            x = layer(x, token_positions, kv_caches[i] if kv_caches is not None else None)
 
         # Final RMSNorm
         x = self.rmsnorm_final(x)
