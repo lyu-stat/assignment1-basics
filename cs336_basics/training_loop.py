@@ -269,31 +269,43 @@ def gradient_clipping(params: Iterable[nn.Parameter], max_norm: float) -> torch.
     return total_norm
 
 
-def compute_parameter_norms(parameters: Iterable[torch.Tensor]) -> tuple[float, float]:
-    """Compute L2 norm and RMS norm for all model parameters combined.
+def _l2_norm_and_rms(tensors: Iterable[torch.Tensor]) -> tuple[float, float]:
+    """Compute the L2 norm and RMS of all elements of the tensors combined.
 
     Args:
-        parameters (Iterable[torch.Tensor]): parameters of the model (or any tensors).
+        tensors (Iterable[torch.Tensor]): the tensors (all on one device).
 
     Returns:
-        tuple[float, float]: a tuple containing the L2 norm and RMS norm.
+        tuple[float, float]: a tuple containing the L2 norm and RMS.
     """
-    tss, total_numel = _sum_of_squares(parameters)
+    tss, total_numel = _sum_of_squares(tensors)
     tss_value = tss.item()  # Single sync
-    rms_norm = math.sqrt(tss_value / total_numel) if total_numel > 0 else 0.0
-    return math.sqrt(tss_value), rms_norm
+    rms = math.sqrt(tss_value / total_numel) if total_numel > 0 else 0.0
+    return math.sqrt(tss_value), rms
+
+
+def compute_weight_norms(weights: Iterable[torch.Tensor]) -> tuple[float, float]:
+    """Compute L2 norm and RMS for all model weights combined.
+
+    Args:
+        weights (Iterable[torch.Tensor]): weights of the model.
+
+    Returns:
+        tuple[float, float]: a tuple containing the L2 norm and RMS.
+    """
+    return _l2_norm_and_rms(weights)
 
 
 def compute_gradient_norms(parameters: Iterable[nn.Parameter]) -> tuple[float, float]:
-    """Compute L2 norm and RMS norm for all gradients combined.
+    """Compute L2 norm and RMS for all gradients combined.
 
     Args:
         parameters (Iterable[nn.Parameter]): parameters of the model.
 
     Returns:
-        tuple[float, float]: a tuple containing the L2 norm and RMS norm of the gradients.
+        tuple[float, float]: a tuple containing the L2 norm and RMS of the gradients.
     """
-    return compute_parameter_norms(p.grad for p in parameters if p.grad is not None)
+    return _l2_norm_and_rms(p.grad for p in parameters if p.grad is not None)
 
 
 def _output_tensors(output: object) -> list[torch.Tensor]:
@@ -308,17 +320,17 @@ def _output_tensors(output: object) -> list[torch.Tensor]:
 
 
 class ActivationNorms:
-    """Measure activation RMS norms during one forward pass.
+    """Measure activation RMS during one forward pass.
 
     Use it as a context manager around the forward pass of a step whose norms
     you want to log, then read the results:
 
         with ActivationNorms(model) as activation_norms:
             logits = model(inputs)
-        total_rms, per_module_rms = activation_norms.rms_norms()
+        total_rms, per_module_rms = activation_norms.rms()
 
     Hooks exist only inside the `with` block, so ordinary steps and validation
-    pay nothing. Sums of squares stay on device, and `rms_norms` reads them all
+    pay nothing. Sums of squares stay on device, and `rms` reads them all
     with a single sync.
     """
 
@@ -361,12 +373,12 @@ class ActivationNorms:
 
         return _hook
 
-    def rms_norms(self) -> tuple[float, dict[str, float]]:
-        """Return the RMS norm of all leaf-module activations combined, and the RMS
-        norm of each module's activations.
+    def rms(self) -> tuple[float, dict[str, float]]:
+        """Return the RMS of all leaf-module activations combined, and the RMS
+        of each module's activations.
 
         Returns:
-            tuple[float, dict[str, float]]: (combined leaf RMS norm, {module name: RMS norm}).
+            tuple[float, dict[str, float]]: (combined leaf RMS, {module name: RMS}).
         """
         names = [n for n in self._sums if self._numels[n] > 0]
         if not names:

@@ -18,7 +18,7 @@ from cs336_basics.optimizer import (
 from cs336_basics.training_loop import (
     ActivationNorms,
     compute_gradient_norms,
-    compute_parameter_norms,
+    compute_weight_norms,
     data_loading,
     estimate_val_loss,
     gradient_clipping,
@@ -97,7 +97,7 @@ def parse_args() -> argparse.Namespace:
         "--norm_interval",
         type=int,
         default=100,
-        help="Interval for logging activation, gradient, and parameter norms.",
+        help="Interval for logging activation, gradient, and weight norms.",
     )
     parser.add_argument(
         "--eval_iterations",
@@ -269,7 +269,7 @@ def main() -> None:
         optimizer.zero_grad()
         loss.backward()
         if log_norms:  # Before clipping, as the gradient norm is logged pre-clip
-            gradient_l2_norm, gradient_rms_norm = compute_gradient_norms(model_parameters)
+            gradient_l2_norm, gradient_rms = compute_gradient_norms(model_parameters)
         gradient_clipping(model_parameters, args.max_norm)
 
         # Adjust learning rate
@@ -306,22 +306,21 @@ def main() -> None:
 
         # Log norms
         if log_norms:
-            activation_rms_norm, activation_per_module_rms_norms = activation_norms.rms_norms()
-            parameter_l2_norm, parameter_rms_norm = compute_parameter_norms(model_parameters)
-            logits_rms_norm = logits.detach().float().square().mean().sqrt().item()
-            activation_per_module_rms_norms_payload = {
-                f"activation_rms_norm/{module_name}": norm
-                for module_name, norm in activation_per_module_rms_norms.items()
+            activation_rms, activation_per_module_rms = activation_norms.rms()
+            weight_l2_norm, weight_rms = compute_weight_norms(model_parameters)
+            logits_rms = logits.detach().float().square().mean().sqrt().item()
+            activation_per_module_rms_payload = {
+                f"activation_rms/{module_name}": rms for module_name, rms in activation_per_module_rms.items()
             }
             run.log(
                 {
                     "gradient_l2_norm": gradient_l2_norm,
-                    "gradient_rms_norm": gradient_rms_norm,
-                    "parameter_l2_norm": parameter_l2_norm,
-                    "parameter_rms_norm": parameter_rms_norm,
-                    "activation_rms_norm": activation_rms_norm,
-                    "logits_rms_norm": logits_rms_norm,
-                    **activation_per_module_rms_norms_payload,
+                    "gradient_rms": gradient_rms,
+                    "weight_l2_norm": weight_l2_norm,
+                    "weight_rms": weight_rms,
+                    "activation_rms": activation_rms,
+                    "logits_rms": logits_rms,
+                    **activation_per_module_rms_payload,
                 },
                 step=t,
             )
